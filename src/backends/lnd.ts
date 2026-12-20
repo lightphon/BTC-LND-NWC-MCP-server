@@ -12,6 +12,7 @@ import type {
   CreatedInvoice,
   InvoiceStatus,
   LightningBackend,
+  PaymentOutcome,
   PaymentResult,
   Transaction,
 } from "../types.js";
@@ -35,6 +36,31 @@ const REQUEST_TIMEOUT_MS = 30_000;
 
 const b64ToHex = (b64: string): string =>
   Buffer.from(b64, "base64").toString("hex");
+
+interface LndListedPayment {
+  payment_hash: string;
+  status: string;
+  value_sat: string;
+  fee_sat: string;
+  fee_msat?: string;
+  creation_date: string;
+}
+
+/** How many recent payments to search for the outcome of one. */
+const OUTCOME_LOOKBACK = 500;
+
+const paymentState = (status: string): PaymentOutcome["state"] =>
+  status === "SUCCEEDED"
+    ? "settled"
+    : status === "FAILED"
+      ? "failed"
+      : "pending";
+
+/** Rounded up, so the spending budget never under-counts fees. */
+const feeSatsOf = (p: { fee_sat: string; fee_msat?: string }): number =>
+  p.fee_msat != null
+    ? Math.ceil(Number(p.fee_msat) / 1000)
+    : Number(p.fee_sat);
 
 interface RpcError {
   code?: number;
@@ -292,10 +318,7 @@ export class LndBackend implements LightningBackend {
       preimage: last.payment_preimage,
       paymentHash: last.payment_hash,
       amountSats: Number(last.value_sat),
-      feeSats:
-        last.fee_msat != null
-          ? Math.ceil(Number(last.fee_msat) / 1000)
-          : Number(last.fee_sat),
+      feeSats: feeSatsOf(last),
     };
   }
 
@@ -318,6 +341,31 @@ export class LndBackend implements LightningBackend {
     };
   }
 
+  /** The most recent payments, unfinished ones included. */
+  private async listPayments(limit: number): Promise<LndListedPayment[]> {
+    const res = await this.request<{ payments?: LndListedPayment[] }>(
+      "GET",
+      // include_incomplete: a payment still in flight must be visible,
+      // or it looks as if it never happened and gets paid again.
+      `/v1/payments?max_payments=${limit}&reversed=true&include_incomplete=true`,
+    );
+    return res.payments ?? [];
+  }
+
+  async getPaymentOutcomes(
+    paymentHashes: string[],
+  ): Promise<Map<string, PaymentOutcome>> {
+    const wanted = new Set(paymentHashes);
+    return new Map(
+      (await this.listPayments(OUTCOME_LOOKBACK))
+        .filter((p) => wanted.has(p.payment_hash))
+        .map((p) => [
+          p.payment_hash,
+          { state: paymentState(p.status), feeSats: feeSatsOf(p) },
+        ]),
+    );
+  }
+
   async listTransactions(opts: { limit?: number }): Promise<Transaction[]> {
     const limit = opts.limit ?? 20;
     const [invoices, payments] = await Promise.all([
@@ -336,20 +384,7 @@ export class LndBackend implements LightningBackend {
         "GET",
         `/v1/invoices?num_max_invoices=${limit}&reversed=true`,
       ),
-      this.request<{
-        payments?: {
-          payment_hash: string;
-          status: string;
-          value_sat: string;
-          fee_sat: string;
-          creation_date: string;
-        }[];
-      }>(
-        "GET",
-        // include_incomplete: a payment still in flight must be visible,
-        // or it looks as if it never happened and gets paid again.
-        `/v1/payments?max_payments=${limit}&reversed=true&include_incomplete=true`,
-      ),
+      this.listPayments(limit),
     ]);
 
     const txs: Transaction[] = [];
@@ -368,19 +403,14 @@ export class LndBackend implements LightningBackend {
         timestamp: Number(inv.settled ? inv.settle_date : inv.creation_date),
       });
     }
-    for (const pay of payments.payments ?? []) {
+    for (const pay of payments) {
       txs.push({
         type: "outgoing",
         paymentHash: pay.payment_hash,
         amountSats: Number(pay.value_sat),
-        feeSats: Number(pay.fee_sat),
+        feeSats: feeSatsOf(pay),
         settled: pay.status === "SUCCEEDED",
-        state:
-          pay.status === "SUCCEEDED"
-            ? "settled"
-            : pay.status === "FAILED"
-              ? "failed"
-              : "pending",
+        state: paymentState(pay.status),
         timestamp: Number(pay.creation_date),
       });
     }

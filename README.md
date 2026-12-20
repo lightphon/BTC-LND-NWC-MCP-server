@@ -13,7 +13,8 @@
 ## Features
 
 - **Two backends, one interface** — connect via **NWC (Nostr Wallet Connect)** to almost any modern wallet (Alby Hub, coinos, Primal, LNbits, …) or directly to your own **LND node** over REST. Adding more backends is a single file.
-- **Spending guard-rails built for agents** — a per-payment cap (`MAX_SEND_SATS`), a rolling 24-hour budget (`DAILY_BUDGET_SATS`), and a routing-fee ceiling (`MAX_FEE_PERCENT`). Set `MAX_SEND_SATS=0` for a receive-only wallet.
+- **Spending guard-rails built for agents** — a per-payment cap (`MAX_SEND_SATS`), a rolling 24-hour budget (`DAILY_BUDGET_SATS`), and a routing-fee ceiling (`MAX_FEE_PERCENT`). The budget survives restarts. Set `MAX_SEND_SATS=0` for a receive-only wallet.
+- **You stay in charge** — ask a person before larger payments (`CONFIRM_ABOVE_SATS`) and restrict who can be paid at all (`ALLOWED_RECIPIENTS`).
 - **Trust, but verify** — invoices are decoded locally before paying; expired invoices are rejected; Lightning-address invoices are checked against the requested amount so a malicious LNURL server can't inflate the charge.
 - **L402 paywalls (machine-payable APIs)** — `l402_fetch` handles the whole [L402/LSAT](https://github.com/lightninglabs/L402) flow: it reads the HTTP 402 challenge, quotes the price to the agent, pays the invoice through whichever backend you configured (direct LND or any NWC wallet — no extra services needed), verifies the preimage, and retries with the `Authorization: L402 macaroon:preimage` token. Tokens are cached per URL so a resource is never paid twice.
 - **Agent-friendly output** — every tool returns structured JSON, and errors come back as readable tool errors instead of crashing the server.
@@ -24,7 +25,7 @@
 
 | Tool | What it does | Moves money? |
 |---|---|---|
-| `get_balance` | Wallet balance + remaining session budget | No |
+| `get_balance` | Wallet balance, spending limits and spend of the last 24 hours | No |
 | `create_invoice` | Create a BOLT11 invoice to receive sats | No |
 | `decode_invoice` | Decode a BOLT11 invoice locally before paying | No |
 | `lookup_invoice` | Check if an invoice was paid (by payment hash) | No |
@@ -50,7 +51,7 @@ Works with both backends (LND and NWC) — payment goes through the exact same c
 
 ## Quick start
 
-Requires **Node.js 22 or newer**.
+Requires **Node.js 22.13 or newer**.
 
 ```bash
 git clone https://github.com/lightphon/BTC-LND-NWC-MCP-server.git
@@ -159,24 +160,49 @@ Full walkthrough in [`fullnode/README.md`](fullnode/README.md).
 | `MAX_SEND_SATS` | `10000` | Max sats per single payment, routing fee excluded; `0` disables sending |
 | `DAILY_BUDGET_SATS` | `50000` | Rolling 24h spend budget, routing fees included; `0` disables the budget |
 | `MAX_FEE_PERCENT` | `1` | Max routing fee as % of the amount (enforced on LND only; NWC wallets choose their own fee) |
+| `CONFIRM_ABOVE_SATS` | — | Ask a person before paying more than this; empty = never, `0` = always |
+| `ALLOWED_RECIPIENTS` | — | Comma-separated list of who may be paid; empty = anyone |
+| `BTC_MCP_DATA_DIR` | `~/.btc-mcp-srv` | Folder of the spending ledger |
 | `DEFAULT_INVOICE_EXPIRY` | `3600` | Default expiry (seconds) for created invoices |
 
 A commented `.env.example` is included for local development.
+
+### Approving larger payments
+
+With `CONFIRM_ABOVE_SATS=1000`, any payment above 1000 sats waits for a person. The question never passes through the agent:
+
+- if your MCP client supports [elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation), it shows the question itself;
+- otherwise a page opens in your browser, served on localhost only. If you answer after the agent has stopped waiting, just tell it to try again: the approval stays valid for 10 minutes, for one payment.
+
+No answer means no payment. On a machine without a browser, the address of the page is written to the server's log.
+
+### Restricting recipients
+
+`ALLOWED_RECIPIENTS=bob@example.com,@mycompany.com,https://api.example.com` limits payments to:
+
+| Entry | Allows |
+|---|---|
+| `bob@example.com` | `pay_lightning_address` to this address |
+| `@example.com` | `pay_lightning_address` to any address of the domain |
+| `03e7156a…` (66 hex characters) | `pay_invoice` for invoices signed by this node |
+| `https://api.example.com` | `l402_fetch` payments to this site |
+
+An invoice only proves which **node** gets paid. With a custodial wallet that is the provider's node, so allowing it allows every customer of that provider: prefer Lightning addresses. `decode_invoice` shows the node of an invoice as `destination`.
 
 ## Security model
 
 This server hands an AI agent the keys to real money. Layer your defenses:
 
 1. **Wallet-side limits first.** NWC connections support wallet-enforced budgets and permissions — set them. On LND, bake a macaroon with only the permissions you need.
-2. **Server-side limits second.** `MAX_SEND_SATS` and `DAILY_BUDGET_SATS` are enforced in this process, before any payment reaches the backend. The daily ledger is in-memory and resets on restart — treat it as a guard-rail, not accounting.
+2. **Server-side limits second.** `MAX_SEND_SATS` and `DAILY_BUDGET_SATS` are enforced in this process, before any payment reaches the backend. The ledger is stored on disk and shared by all servers using the same wallet; if it can't be read, nothing is paid. It is a guard-rail: an agent that can delete files on your computer can also delete the ledger.
 3. **Use a dedicated wallet.** Fund it only with what you're willing to let an agent spend. Don't connect your main stack.
 4. **Secrets stay in env.** The connection string / macaroon never crosses the MCP channel, and `.env` is git-ignored.
 5. **Treat wallet data as untrusted input.** Invoice descriptions, LNURL metadata and transaction memos are attacker-controlled text that flows back to the AI agent — a malicious payee could embed instructions in them (prompt injection). The spending limits are the backstop for exactly this class of attack; keep them tight.
 6. **Hardened by design.** The setup GUI binds to 127.0.0.1, validates the `Host` header (DNS-rebinding protection) and blocks cross-site requests; Lightning addresses, LNURL-pay callbacks and every redirect must be HTTPS on a public hostname (SSRF guard); spending-budget reservations are atomic, include the maximum routing fee, and are released only when a payment has definitively failed.
 7. **L402 is quote-first.** `l402_fetch` never spends without an explicit `max_sats` from the caller, refuses zero-amount and expired invoices, verifies the payment preimage against the invoice hash before trusting the token, only talks to HTTPS origins (HTTP allowed for localhost only), doesn't follow redirects, and every payment still passes through the same spending guard as `pay_invoice`. The token cache is in-memory and per URL.
-8. **Unknown is not failed.** If the connection drops, or the payment is still pending after about a minute (e.g. a hold invoice), the money may still leave. The tool then says that the outcome is unknown, tells the agent not to pay again, and keeps the amount reserved in the 24h budget. `list_transactions` reports each payment as `settled`, `pending` or `failed`.
+8. **Unknown is not failed.** If the connection drops, or the payment is still pending after about a minute (e.g. a hold invoice), the money may still leave. The tool then says that the outcome is unknown, tells the agent not to pay again, and keeps the amount reserved in the 24h budget until the wallet reports the payment as failed. `list_transactions` reports each payment as `settled`, `pending` or `failed`.
 
-Known limitations: the 24h ledger lives in memory (restarting the server resets it — wallet-side budgets don't have this gap), and `LND_SKIP_CERT_VERIFY=true` disables TLS verification and should only ever be used on localhost.
+Known limitations: an agent can split an amount into payments below `CONFIRM_ABOVE_SATS` (the 24h budget still caps the total), and `LND_SKIP_CERT_VERIFY=true` disables TLS verification and should only ever be used on localhost.
 
 ## Development
 
@@ -198,6 +224,9 @@ src/
 ├── env.ts            # zero-dependency .env loader
 ├── tools.ts          # MCP tool definitions
 ├── safety.ts         # spending guard (per-payment cap + 24h budget)
+├── ledger.ts         # 24h spending record on disk (SQLite)
+├── approval.ts       # human approval of larger payments
+├── recipients.ts     # allowlist of recipients
 ├── bolt11.ts         # local BOLT11 decoding
 ├── l402.ts           # L402/LSAT client (challenge parsing, tokens)
 ├── lnaddress.ts      # Lightning address (LUD-16) resolution

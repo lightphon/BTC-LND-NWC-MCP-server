@@ -12,7 +12,7 @@
     "dist"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=22.13"
   },
   "scripts": {
     "build": "tsc && node -e \"require('fs').chmodSync('dist/index.js', 0o755)\"",
@@ -48,6 +48,7 @@
   "dependencies": {
     "@getalby/sdk": "^8.0.3",
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@noble/curves": "^2.0.1",
     "light-bolt11-decoder": "^3.2.0",
     "undici": "^7.0.0",
     "zod": "^3.25.0"

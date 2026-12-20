@@ -1,6 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { once } from "node:events";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { listen } from "./helpers.js";
@@ -45,12 +48,15 @@ test("answers pending calls, then exits when the client closes stdin", async (t)
     setTimeout(() => res.end('{"local_balance":{"sat":"42"}}'), 500);
   });
   t.after(lnd.close);
+  const dir = mkdtempSync(join(tmpdir(), "btc-mcp-"));
+  t.after(() => rmSync(dir, { recursive: true }));
   const child = spawn(process.execPath, [dist("index.js")], {
     env: {
       ...process.env,
       LN_BACKEND: "lnd",
       LND_REST_URL: lnd.url,
       LND_MACAROON_HEX: "00",
+      BTC_MCP_DATA_DIR: dir,
     },
   });
   t.after(() => child.kill("SIGKILL"));

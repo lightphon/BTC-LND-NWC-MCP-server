@@ -8,9 +8,15 @@ import type { AddressInfo, Socket } from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import {
+  ElicitRequestSchema,
+  type ElicitRequest,
+  type ElicitResult,
+} from "@modelcontextprotocol/sdk/types.js";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
 import type { Settings } from "../config.js";
 import type { LightningBackend } from "../types.js";
-import { registerTools } from "../tools.js";
+import { registerTools, type ToolsOptions } from "../tools.js";
 
 const CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
@@ -65,8 +71,18 @@ export interface TestInvoice {
   msat: number;
 }
 
-/** A well-formed, unexpired invoice. The signature is a dummy. */
-export function makeInvoice(msat: number): TestInvoice {
+/** The node that signs test invoices, unless told otherwise. */
+export const NODE = secp256k1.keygen(new Uint8Array(48).fill(7));
+export const NODE_KEY = Buffer.from(NODE.publicKey).toString("hex");
+
+/**
+ * A valid, unexpired invoice.
+ * @param claims writes this public key into the invoice as the payee
+ */
+export function makeInvoice(
+  msat: number,
+  { secretKey = NODE.secretKey, claims = undefined as Uint8Array | undefined } = {},
+): TestInvoice {
   const preimage = randomBytes(32);
   const hash = createHash("sha256").update(preimage).digest();
   const tag = (name: string, words: number[]): number[] => [
@@ -78,10 +94,19 @@ export function makeInvoice(msat: number): TestInvoice {
     ...digits(Math.floor(Date.now() / 1000), 7),
     ...tag("p", toWords(hash)),
     ...tag("d", toWords(Buffer.from("test"))),
-    ...new Array<number>(104).fill(1),
+    ...(claims ? tag("n", toWords(claims)) : []),
   ];
+  const hrp = `lnbc${msat * 10}p`;
+  const bits = words.map((w) => w.toString(2).padStart(5, "0")).join("");
+  const data = bits.match(/.{1,8}/g)!.map((b) => parseInt(b.padEnd(8, "0"), 2));
+  const [recovery, ...compact] = secp256k1.sign(
+    Uint8Array.from([...Buffer.from(hrp), ...data]),
+    secretKey,
+    { format: "recovered" },
+  );
+  words.push(...toWords(Uint8Array.from([...compact, recovery])));
   return {
-    bolt11: bech32(`lnbc${msat * 10}p`, words),
+    bolt11: bech32(hrp, words),
     preimage: preimage.toString("hex"),
     hash: hash.toString("hex"),
     msat,
@@ -119,6 +144,8 @@ export class FakeLnd {
   invoices = new Map<string, TestInvoice>();
   /** payment_request of every payment attempt, verbatim. */
   attempts: string[] = [];
+  /** Payments it reports when asked, status by payment hash. */
+  history = new Map<string, string>();
   url = "";
   close: () => void = () => undefined;
 
@@ -131,6 +158,16 @@ export class FakeLnd {
         req.on("end", () => {
           if (req.url?.startsWith("/v1/balance")) {
             return res.end('{"local_balance":{"sat":"1000000"}}');
+          }
+          if (req.url?.startsWith("/v1/payments")) {
+            const payments = [...this.history].map(([payment_hash, status]) => ({
+              payment_hash,
+              status,
+              value_sat: "0",
+              fee_sat: "3",
+              creation_date: "0",
+            }));
+            return res.end(JSON.stringify({ payments }));
           }
           const pr = (JSON.parse(body) as { payment_request: string })
             .payment_request;
@@ -185,6 +222,7 @@ export const LIMITS: Settings = {
   dailyBudgetSats: 5_000,
   maxFeePercent: 1,
   defaultInvoiceExpiry: 3600,
+  allowedRecipients: [],
 };
 
 export interface ToolResult {
@@ -198,18 +236,37 @@ export interface ToolResult {
 export async function connectTools(
   backend: LightningBackend,
   limits: Partial<Settings> = {},
+  options: ToolsOptions & {
+    /** Makes the client support elicitation, answered by this function. */
+    elicit?: (params: ElicitRequest["params"]) => Promise<ElicitResult>;
+  } = {},
 ) {
   const server = new McpServer({ name: "test", version: "0" });
-  registerTools(server, backend, { ...LIMITS, ...limits });
-  const client = new Client({ name: "test", version: "0" });
+  const tools = registerTools(
+    server,
+    backend,
+    { ...LIMITS, ...limits },
+    options,
+  );
+  const { elicit } = options;
+  const client = new Client(
+    { name: "test", version: "0" },
+    { capabilities: elicit ? { elicitation: {} } : {} },
+  );
+  if (elicit) {
+    client.setRequestHandler(ElicitRequestSchema, (r) => elicit(r.params));
+  }
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);
 
   const call = async (
     name: string,
     args: Record<string, unknown> = {},
+    signal?: AbortSignal,
   ): Promise<ToolResult> => {
-    const res = await client.callTool({ name, arguments: args });
+    const res = await client.callTool({ name, arguments: args }, undefined, {
+      signal,
+    });
     const text = (res.content as { text: string }[])[0].text;
     const isError = Boolean(res.isError);
     return { isError, text, data: isError ? {} : JSON.parse(text) };
@@ -218,6 +275,7 @@ export async function connectTools(
     call,
     spent: async (): Promise<number> =>
       (await call("get_balance")).data.limits.spentLast24hSats,
-    close: () => client.close(),
+    /** What the server does when the client goes away. */
+    closeTools: tools.close,
   };
 }

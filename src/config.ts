@@ -5,10 +5,12 @@
  * form values and the server can build them from process.env with the
  * same code path.
  */
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { LightningBackend } from "./types.js";
 import { NwcBackend } from "./backends/nwc.js";
 import { LndBackend } from "./backends/lnd.js";
+import { splitRecipients } from "./recipients.js";
 
 export interface Settings {
   backend: "nwc" | "lnd";
@@ -22,6 +24,10 @@ export interface Settings {
   dailyBudgetSats: number;
   maxFeePercent: number;
   defaultInvoiceExpiry: number;
+  /** A person must approve payments above this; undefined = never ask. */
+  confirmAboveSats?: number;
+  /** Who may be paid (see recipients.ts); empty = everyone. */
+  allowedRecipients: string[];
 }
 
 export type Config = Settings;
@@ -58,7 +64,30 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Settings {
     dailyBudgetSats: num(env, "DAILY_BUDGET_SATS", 50_000),
     maxFeePercent: num(env, "MAX_FEE_PERCENT", 1),
     defaultInvoiceExpiry: num(env, "DEFAULT_INVOICE_EXPIRY", 3600),
+    confirmAboveSats: env.CONFIRM_ABOVE_SATS?.trim()
+      ? num(env, "CONFIRM_ABOVE_SATS", 0)
+      : undefined,
+    allowedRecipients: splitRecipients(env.ALLOWED_RECIPIENTS ?? ""),
   };
+}
+
+/**
+ * Stable, non-reversible name of the wallet in use: the 24h budget belongs
+ * to a wallet, not to a server process.
+ */
+export function walletId(s: Settings): string {
+  let identity = (s.lndRestUrl ?? "").replace(/\/+$/, "");
+  if (s.backend === "nwc") {
+    // Only what identifies the connection: relays may change
+    const url = new URL(
+      (s.nwcConnectionString ?? "").replace(/^[^:]+:\/*/, "http://"),
+    );
+    identity = `${url.host}:${url.searchParams.get("secret")}`;
+  }
+  return createHash("sha256")
+    .update(`${s.backend}:${identity}`)
+    .digest("hex")
+    .slice(0, 32);
 }
 
 export function createBackend(settings: Settings): LightningBackend {

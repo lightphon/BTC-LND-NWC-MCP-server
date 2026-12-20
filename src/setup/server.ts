@@ -11,7 +11,7 @@
  * no data anywhere except your own wallet backend during "Test".
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { SETUP_PAGE } from "./page.js";
 import { openBrowser } from "./browser.js";
@@ -50,8 +50,11 @@ async function handleTest(res: ServerResponse, raw: string): Promise<void> {
   let settings: Settings;
   try {
     settings = sanitizeSettings(JSON.parse(raw));
-  } catch {
-    return json(res, 400, { ok: false, error: "invalid request body" });
+  } catch (err) {
+    return json(res, 400, {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
   try {
     const backend = createBackend(settings);
@@ -85,11 +88,17 @@ function handleSave(res: ServerResponse, raw: string): void {
   let settings: Settings;
   try {
     settings = sanitizeSettings(JSON.parse(raw));
-  } catch {
-    return json(res, 400, { ok: false, error: "invalid request body" });
+  } catch (err) {
+    return json(res, 400, {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
   try {
-    writeFileSync(envFilePath, renderEnv(settings), { mode: 0o600 });
+    const previous = existsSync(envFilePath)
+      ? readFileSync(envFilePath, "utf8")
+      : "";
+    writeFileSync(envFilePath, renderEnv(settings, previous), { mode: 0o600 });
     json(res, 200, { ok: true, path: envFilePath });
   } catch (err) {
     json(res, 200, {

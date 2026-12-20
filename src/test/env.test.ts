@@ -62,6 +62,35 @@ test("settings survive a round trip through the setup GUI", (t) => {
   assert.deepEqual(loadConfig(withDotEnv({}, file)), before);
 });
 
+test("approval threshold and recipients survive the setup GUI", () => {
+  const env = parseEnv(
+    "LN_BACKEND=nwc\nCONFIRM_ABOVE_SATS=0\n" +
+      "ALLOWED_RECIPIENTS=bob@example.com, @example.org\n",
+  );
+  const before = loadConfig(env);
+  assert.equal(before.confirmAboveSats, 0); // 0 = always ask, not "off"
+  assert.deepEqual(before.allowedRecipients, ["bob@example.com", "@example.org"]);
+  const after = loadConfig(parseEnv(renderEnv(sanitizeSettings(before))));
+  assert.deepEqual(after, before);
+
+  const off = loadConfig(parseEnv(renderEnv(sanitizeSettings({}))));
+  assert.equal(off.confirmAboveSats, undefined);
+  assert.deepEqual(off.allowedRecipients, []);
+
+  assert.throws(() => sanitizeSettings({ confirmAboveSats: "-1" }));
+  assert.throws(() => sanitizeSettings({ confirmAboveSats: "1k" }));
+  assert.throws(() => sanitizeSettings({ allowedRecipients: "bob" }));
+});
+
+test("the setup GUI keeps variables it does not know", () => {
+  const text = renderEnv(
+    sanitizeSettings({}),
+    "BTC_MCP_DATA_DIR=/data\nMAX_SEND_SATS=1\n",
+  );
+  assert.equal(parseEnv(text).BTC_MCP_DATA_DIR, "/data");
+  assert.equal(parseEnv(text).MAX_SEND_SATS, "10000");
+});
+
 test("variables that are already set win over the file", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "btc-mcp-"));
   t.after(() => rmSync(dir, { recursive: true }));

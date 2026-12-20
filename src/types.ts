@@ -46,6 +46,14 @@ export interface PaymentResult {
   feeSats: number;
 }
 
+/** What a wallet knows about an outgoing payment. */
+export interface PaymentOutcome {
+  /** "settled" and "failed" are final. */
+  state: "settled" | "pending" | "failed";
+  /** Routing fee paid, in sats; 0 unless settled. */
+  feeSats: number;
+}
+
 export interface Transaction {
   type: "incoming" | "outgoing";
   paymentHash: string;
@@ -93,6 +101,14 @@ export interface LightningBackend {
   lookupInvoice(opts: { paymentHash: string }): Promise<InvoiceStatus>;
 
   listTransactions(opts: { limit?: number }): Promise<Transaction[]>;
+
+  /**
+   * Outcome of outgoing payments, by payment hash. Leave out those the
+   * wallet doesn't know: that is no proof that they failed.
+   */
+  getPaymentOutcomes(
+    paymentHashes: string[],
+  ): Promise<Map<string, PaymentOutcome>>;
 
   /** Free any sockets/handles so the process can exit cleanly. */
   close(): Promise<void>;

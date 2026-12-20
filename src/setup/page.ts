@@ -329,6 +329,15 @@ export const SETUP_PAGE = /* html */ `<!DOCTYPE html>
         <input type="number" id="expiry" min="60" value="3600">
       </div>
     </div>
+    <label for="confirmAbove">Ask me before paying more than (sats)</label>
+    <input type="number" id="confirmAbove" min="0" placeholder="never ask">
+    <div class="hint">You approve in your MCP client or, if it can't ask, on a page that opens in this
+      browser. 0 = ask for every payment. Smaller payments still count towards the 24h budget.</div>
+    <label for="allowed">Who may be paid</label>
+    <input type="text" id="allowed" placeholder="anyone" autocomplete="off">
+    <div class="hint">Leave empty for anyone, or list, separated by commas: Lightning addresses
+      (<code>bob@example.com</code>), whole domains (<code>@example.com</code>), node public keys (for
+      invoices) and L402 sites (<code>https://api.example.com</code>).</div>
     <div class="actions">
       <button class="btn btn-primary" id="btnTest" onclick="testConn()">⚡ Test connection</button>
       <button class="btn btn-ghost" id="btnSave" onclick="save()">💾 Save configuration (.env)</button>
@@ -701,6 +710,8 @@ function collect() {
     dailyBudgetSats: Number($('daily').value || 0),
     maxFeePercent: Number($('fee').value || 0),
     defaultInvoiceExpiry: Number($('expiry').value || 3600),
+    confirmAboveSats: $('confirmAbove').value.trim(),
+    allowedRecipients: $('allowed').value,
   };
 }
 
@@ -757,6 +768,8 @@ function renderJson() {
     env.MAX_SEND_SATS = String(s.maxSendSats);
     env.DAILY_BUDGET_SATS = String(s.dailyBudgetSats);
     env.MAX_FEE_PERCENT = String(s.maxFeePercent);
+    if (s.confirmAboveSats !== '') env.CONFIRM_ABOVE_SATS = s.confirmAboveSats;
+    if (s.allowedRecipients.trim()) env.ALLOWED_RECIPIENTS = s.allowedRecipients.trim();
   }
   const entry = {
     'bitcoin-lightning': {
@@ -808,6 +821,8 @@ async function init() {
       $('daily').value = cfg.dailyBudgetSats;
       $('fee').value = cfg.maxFeePercent;
       $('expiry').value = cfg.defaultInvoiceExpiry;
+      $('confirmAbove').value = cfg.confirmAboveSats ?? '';
+      $('allowed').value = (cfg.allowedRecipients || []).join(', ');
       setBackend(cfg.backend);
       return;
     }

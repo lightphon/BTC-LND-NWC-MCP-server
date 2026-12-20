@@ -11,7 +11,11 @@ const opener = (url: string): { bin: string; args: string[] } =>
       : { bin: "xdg-open", args: [url] };
 
 export function openBrowser(url: string, cmd = opener(url)): void {
-  const child = spawn(cmd.bin, cmd.args, { stdio: "ignore", detached: true });
+  const child = spawn(cmd.bin, cmd.args, {
+    stdio: "ignore",
+    detached: true,
+    windowsHide: true,
+  });
   // A missing opener (e.g. a server without xdg-open) is reported through
   // this event, not thrown, and would crash the process if unhandled.
   child.on("error", () => {

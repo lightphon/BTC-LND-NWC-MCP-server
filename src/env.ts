@@ -6,6 +6,7 @@
  * client config always win over the file.
  */
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -16,6 +17,11 @@ export const packageRoot = join(
 );
 
 export const envFilePath = join(packageRoot, ".env");
+
+/** Where the spending ledger lives: outside the package, so that updating
+ *  or reinstalling it doesn't reset the budget. */
+export const dataDir = (env: NodeJS.ProcessEnv = process.env): string =>
+  env.BTC_MCP_DATA_DIR?.trim() || join(homedir(), ".btc-mcp-srv");
 
 /** Parse the content of a .env file into key/value pairs. */
 export function parseEnv(content: string): Record<string, string> {

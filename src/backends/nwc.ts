@@ -19,6 +19,7 @@ import type {
   CreatedInvoice,
   InvoiceStatus,
   LightningBackend,
+  PaymentOutcome,
   PaymentResult,
   Transaction,
 } from "../types.js";
@@ -158,6 +159,26 @@ export class NwcBackend implements LightningBackend {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  async getPaymentOutcomes(
+    paymentHashes: string[],
+  ): Promise<Map<string, PaymentOutcome>> {
+    const outcomes = new Map<string, PaymentOutcome>();
+    await Promise.all(
+      paymentHashes.map(async (hash) => {
+        const tx = await this.findOutgoing(hash);
+        if (!tx) return;
+        outcomes.set(hash, {
+          state:
+            tx.state === "settled" || tx.state === "failed"
+              ? tx.state
+              : "pending",
+          feeSats: tx.fees_paid ? feeToSat(tx.fees_paid) : 0,
+        });
+      }),
+    );
+    return outcomes;
   }
 
   async lookupInvoice(opts: { paymentHash: string }): Promise<InvoiceStatus> {

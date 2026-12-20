@@ -10,8 +10,11 @@ import { z } from "zod";
 import type { Config } from "./config.js";
 import type { LightningBackend, PaymentResult } from "./types.js";
 import { PaymentFailedError } from "./types.js";
-import { SpendingGuard } from "./safety.js";
-import { decodeBolt11 } from "./bolt11.js";
+import { Approver } from "./approval.js";
+import { BudgetExceededError, SpendingGuard } from "./safety.js";
+import { decodeBolt11, type DecodedInvoice } from "./bolt11.js";
+import type { Ledger } from "./ledger.js";
+import { Allowlist, describeRecipient, type Recipient } from "./recipients.js";
 import { resolveLightningAddress } from "./lnaddress.js";
 import {
   L402TokenStore,
@@ -63,30 +66,126 @@ const fail = (err: unknown) => ({
   isError: true,
 });
 
+export interface ToolsOptions {
+  /** Where the 24h budget is recorded. Default: in memory. */
+  ledger?: Ledger;
+  /** How to show the approval page to the user. Default: their browser. */
+  openUrl?: (url: string) => void;
+  /** How long a call waits for an answer on that page. */
+  approvalWaitMs?: number;
+}
+
+/** Throws if the configuration is not valid. */
 export function registerTools(
   server: McpServer,
   backend: LightningBackend,
   config: Config,
-): void {
-  const guard = new SpendingGuard(config.maxSendSats, config.dailyBudgetSats);
+  options: ToolsOptions = {},
+): { close: () => void } {
+  const guard = new SpendingGuard(
+    config.maxSendSats,
+    config.dailyBudgetSats,
+    options.ledger,
+  );
+  const allowlist = new Allowlist(config.allowedRecipients);
+  const approver = new Approver(
+    server.server,
+    options.openUrl,
+    options.approvalWaitMs,
+  );
+  const reconcile = (): Promise<void> =>
+    guard.reconcile((hashes) => backend.getPaymentOutcomes(hashes));
 
   const maxFeeFor = (amountSats: number): number =>
     Math.max(1, Math.ceil((amountSats * config.maxFeePercent) / 100));
 
+  /** Throws if the limits rule this payment out. Reserves nothing. */
+  const checkLimits = async (
+    recipient: Recipient,
+    amountSats: number,
+  ): Promise<void> => {
+    allowlist.check(recipient);
+    const maxFeeSats = maxFeeFor(amountSats);
+    try {
+      guard.check(amountSats, maxFeeSats);
+    } catch (err) {
+      if (!(err instanceof BudgetExceededError)) throw err;
+      // Payments that turned out to have failed may free enough budget
+      await reconcile();
+      guard.check(amountSats, maxFeeSats);
+    }
+  };
+
+  /** Throws unless a person approves, if the amount calls for it. */
+  const requireApproval = async (
+    req: Parameters<Approver["ask"]>[0],
+    signal: AbortSignal,
+  ): Promise<void> => {
+    if (
+      config.confirmAboveSats == null ||
+      req.amountSats <= config.confirmAboveSats
+    ) {
+      return;
+    }
+    switch (await approver.ask(req, signal)) {
+      case "approved":
+        return;
+      case "declined":
+        throw new Error(
+          "The user DECLINED this payment; nothing was paid. Do not try " +
+            "it again, nor split it into smaller payments, unless they " +
+            "ask you to.",
+        );
+      case "waiting":
+        throw new Error(
+          `Nothing was paid yet: payments above ${config.confirmAboveSats} ` +
+            "sats need the user's approval, on a page opened in their " +
+            "browser. Ask them to answer it, then call " +
+            "this tool again with the same arguments.",
+        );
+      case "unanswered":
+        throw new Error(
+          "Nothing was paid: the user did not answer the approval request.",
+        );
+    }
+  };
+
   /**
-   * The single path through which money leaves: reserve budget, pay, then
-   * settle the reservation according to what really happened.
+   * The single path through which money leaves: check the limits, ask for
+   * approval, reserve budget, pay, then settle the reservation according
+   * to what really happened.
    */
   const payGuarded = async (opts: {
     bolt11: string;
-    paymentHash: string;
+    decoded: DecodedInvoice;
     amountSats: number;
     /** Only for zero-amount invoices. */
     setAmount?: boolean;
+    recipient: Recipient;
+    /** Shown when asking for approval. Default: the invoice's own. */
+    description?: string;
+    /** Same key = same payment, as far as an approval is concerned. */
+    approvalKey: string;
+    signal: AbortSignal;
   }): Promise<PaymentResult> => {
-    const { amountSats } = opts;
+    const { amountSats, decoded, signal } = opts;
+    const { paymentHash } = decoded;
     const maxFeeSats = maxFeeFor(amountSats);
-    const reservation = guard.reserve(amountSats, maxFeeSats);
+    await checkLimits(opts.recipient, amountSats);
+    await requireApproval(
+      {
+        key: opts.approvalKey,
+        amountSats,
+        maxFeeSats,
+        recipient: describeRecipient(opts.recipient),
+        description: opts.description || decoded.description,
+      },
+      signal,
+    );
+    // Nobody is waiting for the result any more: don't pay behind their back
+    if (signal.aborted) throw new Error("Cancelled; nothing was paid.");
+
+    const reservation = guard.reserve(amountSats, maxFeeSats, paymentHash);
     let result: PaymentResult;
     try {
       result = await backend.payInvoice({
@@ -103,9 +202,10 @@ export function registerTools(
       throw new Error(
         `${messageOf(err)}. The outcome of this payment is UNKNOWN: it may ` +
           "still complete, so do NOT pay again. Check list_transactions " +
-          `for payment_hash ${opts.paymentHash}: retry only if its state is ` +
+          `for payment_hash ${paymentHash}: retry only if its state is ` +
           '"failed" (not being listed is no proof of failure). ' +
-          `${amountSats + maxFeeSats} sats stay reserved in the 24h budget.`,
+          `${amountSats + maxFeeSats} sats stay reserved in the 24h budget ` +
+          "until the wallet reports the payment as failed.",
       );
     }
     reservation.commit(amountSats + result.feeSats);
@@ -118,21 +218,40 @@ export function registerTools(
       title: "Get wallet balance",
       description:
         "Get the current spendable Lightning wallet balance in satoshis, " +
-        "plus the remaining spending budget for this session.",
+        "plus the spending limits and what was spent in the last 24 hours.",
       inputSchema: {},
     },
     async () => {
       try {
         const balance = await backend.getBalance();
-        return ok({
-          ...balance,
-          backend: backend.name,
-          limits: {
-            maxSendSats: config.maxSendSats,
-            dailyBudgetSats: config.dailyBudgetSats || null,
-            spentLast24hSats: guard.spentLast24h(),
-          },
-        });
+        await reconcile();
+        const limits = {
+          maxSendSats: config.maxSendSats,
+          dailyBudgetSats: config.dailyBudgetSats || null,
+          approvalNeededAboveSats: config.confirmAboveSats ?? null,
+          allowedRecipients: config.allowedRecipients.length
+            ? config.allowedRecipients
+            : null,
+        };
+        try {
+          return ok({
+            ...balance,
+            backend: backend.name,
+            limits: {
+              ...limits,
+              spentLast24hSats: guard.spentLast24h(),
+              ofWhichPendingSats: guard.pendingSats(),
+            },
+          });
+        } catch (err) {
+          // An unusable ledger blocks payments, not looking at the balance
+          return ok({
+            ...balance,
+            backend: backend.name,
+            limits,
+            warning: messageOf(err),
+          });
+        }
       } catch (err) {
         return fail(err);
       }
@@ -205,7 +324,7 @@ export function registerTools(
           ),
       },
     },
-    async ({ bolt11, amount_sats }) => {
+    async ({ bolt11, amount_sats }, { signal }) => {
       try {
         const invoice = bolt11.trim();
         const decoded = decodeBolt11(invoice);
@@ -236,9 +355,12 @@ export function registerTools(
         return ok(
           await payGuarded({
             bolt11: invoice,
-            paymentHash: decoded.paymentHash,
+            decoded,
             amountSats: amount,
             setAmount: decoded.amountSats == null,
+            recipient: { kind: "invoice", nodeKey: decoded.destination },
+            approvalKey: decoded.paymentHash,
+            signal,
           }),
         );
       } catch (err) {
@@ -272,11 +394,11 @@ export function registerTools(
           .describe("Optional comment for the recipient (if supported)"),
       },
     },
-    async ({ address, amount_sats, comment }) => {
+    async ({ address, amount_sats, comment }, { signal }) => {
       try {
-        // Cheap early refusal, before contacting anyone. payGuarded()
-        // checks again, atomically, right before paying.
-        guard.check(amount_sats, maxFeeFor(amount_sats));
+        const recipient: Recipient = { kind: "address", address };
+        // Refuse early, before contacting anyone
+        await checkLimits(recipient, amount_sats);
         const resolved = await resolveLightningAddress(
           address,
           amount_sats,
@@ -297,8 +419,13 @@ export function registerTools(
         }
         const result = await payGuarded({
           bolt11: resolved.bolt11,
-          paymentHash: decoded.paymentHash,
+          decoded,
           amountSats: amount_sats,
+          recipient,
+          description: resolved.description,
+          // Every call gets a new invoice: an approval must outlive it
+          approvalKey: `${address.trim().toLowerCase()} ${amount_sats}`,
+          signal,
         });
         return ok({ ...result, address, description: resolved.description });
       } catch (err) {
@@ -313,8 +440,8 @@ export function registerTools(
       title: "Decode Lightning invoice",
       description:
         "Decode a BOLT11 invoice locally (no payment is made). Use this " +
-        "to inspect amount, description, payment hash, expiry and network " +
-        "before deciding to pay.",
+        "to inspect amount, description, destination node, expiry and " +
+        "network before deciding to pay.",
       inputSchema: {
         bolt11: z.string().min(20).describe("The BOLT11 invoice string"),
       },
@@ -448,7 +575,7 @@ export function registerTools(
           ),
       },
     },
-    async ({ url: rawUrl, method, headers, body, max_sats }) => {
+    async ({ url: rawUrl, method, headers, body, max_sats }, { signal }) => {
       try {
         const url = validateL402Url(rawUrl);
         const verb = method ?? "GET";
@@ -545,8 +672,11 @@ export function registerTools(
         //    under the same spending guard as every other payment.
         const payment = await payGuarded({
           bolt11: challenge.invoice,
-          paymentHash: decoded.paymentHash,
+          decoded,
           amountSats: amount,
+          recipient: { kind: "l402", origin: url.origin },
+          approvalKey: `${resourceKey(url)} ${amount}`,
+          signal,
         });
 
         if (!verifyPreimage(payment.preimage, decoded.paymentHash)) {
@@ -641,4 +771,6 @@ export function registerTools(
       }
     },
   );
+
+  return { close: () => approver.close() };
 }
