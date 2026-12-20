@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   generateFullNodeStack,
+  optionsFromConfigs,
+  parseFullNodeArgs,
   rpcAuthLine,
   sanitizeDataDir,
   sanitizeFullNodeOptions,
@@ -13,8 +15,8 @@ test("rpcauth line matches Bitcoin Core's algorithm", () => {
   assert.match(line, /^rpcauth=user:00112233445566778899aabbccddeeff\$[0-9a-f]{64}$/);
 });
 
-test("sanitizes bad options to safe defaults", () => {
-  const o = sanitizeFullNodeOptions({ network: "regtest", pruneMb: 100, alias: "" });
+test("fills in missing options", () => {
+  const o = sanitizeFullNodeOptions({ pruneMb: 100, alias: "" });
   assert.equal(o.network, "mainnet");
   assert.equal(o.pruneMb, 550); // clamped to bitcoind minimum
   assert.equal(o.alias, "btc-mcp-srv node");
@@ -108,4 +110,61 @@ test("relocated data directory rewires the bitcoind bind mount", () => {
   // and recorded in the stack metadata
   const meta = JSON.parse(byPath["stack.json"].content) as { dataDir: string };
   assert.equal(meta.dataDir, "E:/btc-data");
+});
+
+test("invalid options are errors, never silent defaults", () => {
+  for (const network of ["testnet", "regtest", "Signet", ""]) {
+    assert.throws(
+      () => sanitizeFullNodeOptions({ network }),
+      /unknown network/,
+      network,
+    );
+  }
+  for (const pruneMb of ["20gb", NaN, -1]) {
+    assert.throws(() => sanitizeFullNodeOptions({ pruneMb }), /prune must be/);
+  }
+});
+
+test("parses the fullnode command line strictly", () => {
+  assert.deepEqual(parseFullNodeArgs([]), {
+    network: "mainnet",
+    pruneMb: 80_000,
+    withAlbyHub: true,
+    alias: "btc-mcp-srv node",
+    dataDir: "./bitcoin",
+  });
+  const o = parseFullNodeArgs(
+    ["--network", "signet", "--prune=0", "--no-alby", "--datadir", "E:/btc"],
+  );
+  assert.equal(o.network, "signet");
+  assert.equal(o.pruneMb, 0);
+  assert.equal(o.withAlbyHub, false);
+  assert.equal(o.dataDir, "E:/btc");
+
+  for (const bad of [
+    ["--network", "testnet"],
+    ["--prune", "20gb"],
+    ["--prune", "--no-alby"],
+    ["--datadir"],
+    ["--netwrok", "signet"],
+  ]) {
+    assert.throws(() => parseFullNodeArgs(bad), Error, bad.join(" "));
+  }
+});
+
+test("prune target and alias can be read back for the next run", () => {
+  for (const pruneMb of [0, 20_000]) {
+    const { files } = generateFullNodeStack({ pruneMb, alias: "my node" });
+    const read = (path: string) =>
+      files.find((f) => f.relPath === path)!.content;
+    const meta = JSON.parse(read("stack.json"));
+    assert.equal(meta.pruneMb, pruneMb);
+    assert.equal(meta.alias, "my node");
+    // same answer from the configs, for stacks with an older stack.json
+    assert.deepEqual(
+      optionsFromConfigs(read("bitcoin/bitcoin.conf"), read("lnd/lnd.conf")),
+      { pruneMb, alias: "my node" },
+    );
+  }
+  assert.deepEqual(optionsFromConfigs("", ""), {});
 });

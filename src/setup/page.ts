@@ -301,6 +301,8 @@ export const SETUP_PAGE = /* html */ `<!DOCTYPE html>
       <label for="lndMac">Macaroon (hex)</label>
       <input type="password" id="lndMac" placeholder="0201036c6e64…" autocomplete="off">
       <label class="check"><input type="checkbox" onchange="lndMac.type=this.checked?'text':'password'"> Show</label>
+      <label for="lndMacPath">…or macaroon file path <span style="opacity:.7">(used when the hex field is empty)</span></label>
+      <input type="text" id="lndMacPath" placeholder="/path/to/admin.macaroon">
       <label for="lndCert">TLS certificate path <span style="opacity:.7">(recommended)</span></label>
       <input type="text" id="lndCert" placeholder="/path/to/tls.cert">
       <label class="check"><input type="checkbox" id="lndSkip"> Skip TLS verification (localhost only!)</label>
@@ -411,6 +413,8 @@ async function checkPrereqs() {
       const m = r.stack.meta;
       if (m.network) $('fnNetwork').value = m.network;
       $('fnAlby').checked = m.withAlbyHub !== false;
+      if (m.pruneMb != null) $('fnPrune').value = m.pruneMb;
+      if (m.alias) $('fnAlias').value = m.alias;
       if (m.dataDir && m.dataDir !== './bitcoin') $('fnDataDir').value = m.dataDir;
     }
     const li = [];
@@ -668,6 +672,7 @@ async function useThisNode(btn) {
     if (r.ok && r.macaroonHex) {
       $('lndUrl').value = r.restUrl;
       $('lndMac').value = r.macaroonHex;
+      $('lndMacPath').value = '';
       $('lndCert').value = r.tlsCertPath;
       $('lndSkip').checked = false;
       renderJson();
@@ -689,6 +694,7 @@ function collect() {
     nwcConnectionString: $('nwc').value.trim(),
     lndRestUrl: $('lndUrl').value.trim(),
     lndMacaroonHex: $('lndMac').value.trim(),
+    lndMacaroonPath: $('lndMacPath').value.trim(),
     lndTlsCertPath: $('lndCert').value.trim(),
     lndSkipCertVerify: $('lndSkip').checked,
     maxSendSats: Number($('maxSend').value || 0),
@@ -743,7 +749,8 @@ function renderJson() {
       env.NWC_CONNECTION_STRING = s.nwcConnectionString || '<your NWC string>';
     } else {
       env.LND_REST_URL = s.lndRestUrl || 'https://127.0.0.1:8080';
-      env.LND_MACAROON_HEX = s.lndMacaroonHex || '<hex macaroon>';
+      if (!s.lndMacaroonHex && s.lndMacaroonPath) env.LND_MACAROON_PATH = s.lndMacaroonPath;
+      else env.LND_MACAROON_HEX = s.lndMacaroonHex || '<hex macaroon>';
       if (s.lndTlsCertPath) env.LND_TLS_CERT_PATH = s.lndTlsCertPath;
       if (s.lndSkipCertVerify) env.LND_SKIP_CERT_VERIFY = 'true';
     }
@@ -794,6 +801,7 @@ async function init() {
       $('nwc').value = cfg.nwcConnectionString || '';
       $('lndUrl').value = cfg.lndRestUrl || '';
       $('lndMac').value = cfg.lndMacaroonHex || '';
+      $('lndMacPath').value = cfg.lndMacaroonPath || '';
       $('lndCert').value = cfg.lndTlsCertPath || '';
       $('lndSkip').checked = !!cfg.lndSkipCertVerify;
       $('maxSend').value = cfg.maxSendSats;

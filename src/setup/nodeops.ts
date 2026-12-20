@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Agent, fetch as undiciFetch } from "undici";
 import { packageRoot } from "../env.js";
-import type { FullNodeNetwork } from "./fullnode.js";
+import { optionsFromConfigs, type FullNodeNetwork } from "./fullnode.js";
 
 export const fullnodeDir = join(packageRoot, "fullnode");
 const metaPath = join(fullnodeDir, "stack.json");
@@ -19,15 +19,34 @@ const metaPath = join(fullnodeDir, "stack.json");
 export interface StackMeta {
   network: FullNodeNetwork;
   withAlbyHub: boolean;
+  /** Prune target in MB, 0 = archival. Absent only if it can't be read. */
+  pruneMb?: number;
+  alias?: string;
   /** Bitcoin Core data directory (host path). Absent in stacks generated
    *  before this option existed — treat as the default ./bitcoin. */
   dataDir?: string;
   generatedAt: string;
 }
 
+const readText = (...path: string[]): string => {
+  try {
+    return readFileSync(join(fullnodeDir, ...path), "utf8");
+  } catch {
+    return "";
+  }
+};
+
 export function readStackMeta(): StackMeta | null {
   try {
-    return JSON.parse(readFileSync(metaPath, "utf8")) as StackMeta;
+    const meta = JSON.parse(readFileSync(metaPath, "utf8")) as StackMeta;
+    if (meta.pruneMb != null) return meta;
+    return {
+      ...optionsFromConfigs(
+        readText("bitcoin", "bitcoin.conf"),
+        readText("lnd", "lnd.conf"),
+      ),
+      ...meta,
+    };
   } catch {
     return null;
   }

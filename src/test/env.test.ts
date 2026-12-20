@@ -1,6 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseEnv } from "../env.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig } from "../config.js";
+import { parseEnv, withDotEnv } from "../env.js";
+import { renderEnv, sanitizeSettings } from "../setup/settings.js";
 
 test("parses key=value pairs", () => {
   const parsed = parseEnv("A=1\nB=hello world\n");
@@ -25,4 +30,44 @@ test("keeps = characters inside values", () => {
 test("handles CRLF line endings (Windows)", () => {
   const parsed = parseEnv("A=1\r\nB=2\r\n");
   assert.deepEqual(parsed, { A: "1", B: "2" });
+});
+
+test("the setup GUI sees what it has just saved", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "btc-mcp-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const file = join(dir, ".env");
+  const save = (raw: object) =>
+    writeFileSync(file, renderEnv(sanitizeSettings(raw)));
+  const load = () => loadConfig(withDotEnv({}, file));
+
+  save({ backend: "lnd", maxSendSats: 10_000 });
+  assert.equal(load().maxSendSats, 10_000);
+  save({ ...load(), maxSendSats: 500 });
+  assert.equal(load().maxSendSats, 500);
+  assert.equal(process.env.MAX_SEND_SATS, undefined);
+});
+
+test("settings survive a round trip through the setup GUI", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "btc-mcp-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const file = join(dir, ".env");
+  writeFileSync(
+    file,
+    "LN_BACKEND=lnd\nLND_REST_URL=https://127.0.0.1:8080\n" +
+      "LND_MACAROON_PATH=/home/me/agent.macaroon\n",
+  );
+  const before = loadConfig(withDotEnv({}, file));
+  assert.equal(before.lndMacaroonPath, "/home/me/agent.macaroon");
+  writeFileSync(file, renderEnv(sanitizeSettings(before)));
+  assert.deepEqual(loadConfig(withDotEnv({}, file)), before);
+});
+
+test("variables that are already set win over the file", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "btc-mcp-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const file = join(dir, ".env");
+  writeFileSync(file, "MAX_SEND_SATS=1\nDAILY_BUDGET_SATS=2\n");
+  const cfg = loadConfig(withDotEnv({ MAX_SEND_SATS: "7" }, file));
+  assert.equal(cfg.maxSendSats, 7);
+  assert.equal(cfg.dailyBudgetSats, 2);
 });

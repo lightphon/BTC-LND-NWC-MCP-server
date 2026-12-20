@@ -12,11 +12,16 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { loadDotEnv } from "./env.js";
 import { loadConfig, createBackend } from "./config.js";
+import { keepStdoutClean, trackRequests } from "./lifecycle.js";
 import { registerTools } from "./tools.js";
 
 const log = (...args: unknown[]) => console.error("[btc-mcp-srv]", ...args);
 
+/** Longest wait for running calls once the client has gone. */
+const DRAIN_MS = 90_000;
+
 async function main(): Promise<void> {
+  keepStdoutClean();
   loadDotEnv();
   const config = loadConfig();
   const backend = createBackend(config);
@@ -40,18 +45,24 @@ async function main(): Promise<void> {
 
   registerTools(server, backend, config);
 
-  const shutdown = async (signal: string) => {
-    log(`received ${signal}, shutting down`);
+  const shutdown = async (reason: string) => {
+    log(`${reason}, shutting down`);
     try {
       await backend.close();
     } finally {
       process.exit(0);
     }
   };
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => void shutdown("received SIGINT"));
+  process.on("SIGTERM", () => void shutdown("received SIGTERM"));
 
   const transport = new StdioServerTransport();
+  const idle = trackRequests(transport);
+  // The client closing stdin is the normal way for a stdio server to end.
+  // Without this an open relay connection would keep the process alive.
+  process.stdin.once("end", () => {
+    void idle(DRAIN_MS).then(() => shutdown("client disconnected"));
+  });
   await server.connect(transport);
   log(
     `ready — backend=${backend.name}, ` +

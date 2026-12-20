@@ -76,25 +76,35 @@ test("verifyPreimage rejects a wrong or malformed preimage", () => {
   assert.equal(verifyPreimage("aa".repeat(31), hash), false);
 });
 
-test("token store caches, lists and forgets tokens per origin", () => {
+test("token store offers the best candidates first", () => {
   const store = new L402TokenStore();
-  const token = {
-    origin: "https://api.example.com",
+  const token = (url: string) => ({
+    url,
     scheme: "L402",
     macaroon: MAC,
     preimage: "cc".repeat(32),
     amountSats: 21,
     acquiredAt: 1_700_000_000,
-  };
-  store.set(token);
-  assert.equal(store.get(token.origin)?.amountSats, 21);
-  assert.equal(
-    store.authHeaderFor(token.origin),
-    `L402 ${MAC}:${"cc".repeat(32)}`,
-  );
+  });
+  const api = "https://api.example.com";
+  store.set(token(`${api}/a?id=1`));
+  store.set(token(`${api}/b`));
+  store.set(token(`${api}/c`));
+  store.set(token("https://other.example.com/a"));
+
+  const urls = (u: string) => store.candidates(new URL(u)).map((t) => t.url);
+  // exact URL, then newest first
+  assert.deepEqual(urls(`${api}/b#top`), [
+    `${api}/b`,
+    `${api}/c`,
+    `${api}/a?id=1`,
+  ]);
+  // same path before the rest
+  assert.equal(urls(`${api}/a?id=2`)[0], `${api}/a?id=1`);
+  assert.deepEqual(urls("https://unknown.example.com/a"), []);
+
+  assert.equal(store.delete(new URL(`${api}/b`)), true);
+  assert.equal(store.delete(new URL(`${api}/b`)), false);
+  assert.equal(store.deleteOrigin(api), 2);
   assert.equal(store.list().length, 1);
-  assert.equal(store.authHeaderFor("https://other.example.com"), undefined);
-  assert.equal(store.delete(token.origin), true);
-  assert.equal(store.delete(token.origin), false);
-  assert.equal(store.list().length, 0);
 });

@@ -39,13 +39,24 @@ export function parseEnv(content: string): Record<string, string> {
   return out;
 }
 
-/** Load .env from the package root into process.env (non-overriding). */
-export function loadDotEnv(path = envFilePath): void {
-  if (!existsSync(path)) return;
+/**
+ * `env` completed with the variables of a .env file, which never override
+ * the ones already set. Reads the file every time and modifies nothing.
+ */
+export function withDotEnv(
+  env: NodeJS.ProcessEnv,
+  path = envFilePath,
+): NodeJS.ProcessEnv {
+  const merged = { ...env };
+  if (!existsSync(path)) return merged;
   const parsed = parseEnv(readFileSync(path, "utf8"));
   for (const [key, value] of Object.entries(parsed)) {
-    if (process.env[key] == null || process.env[key] === "") {
-      process.env[key] = value;
-    }
+    if (merged[key] == null || merged[key] === "") merged[key] = value;
   }
+  return merged;
+}
+
+/** Load .env from the package root into process.env (non-overriding). */
+export function loadDotEnv(path = envFilePath): void {
+  Object.assign(process.env, withDotEnv(process.env, path));
 }

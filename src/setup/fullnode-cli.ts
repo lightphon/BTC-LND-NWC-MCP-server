@@ -8,22 +8,25 @@
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { generateFullNodeStack } from "./fullnode.js";
+import {
+  generateFullNodeStack,
+  parseFullNodeArgs,
+  type FullNodeOptions,
+} from "./fullnode.js";
 import { packageRoot } from "../env.js";
 
-const args = process.argv.slice(2);
-const flag = (name: string): string | undefined => {
-  const i = args.indexOf(`--${name}`);
-  return i >= 0 ? args[i + 1] : undefined;
-};
-
-const stack = generateFullNodeStack({
-  network: flag("network") ?? "mainnet",
-  pruneMb: Number(flag("prune") ?? 80_000),
-  withAlbyHub: !args.includes("--no-alby"),
-  alias: flag("alias") ?? "btc-mcp-srv node",
-  dataDir: flag("datadir") ?? "",
-});
+let options: FullNodeOptions;
+try {
+  options = parseFullNodeArgs(process.argv.slice(2));
+} catch (err) {
+  console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(
+    "Usage: npm run fullnode -- [--network mainnet|testnet4|signet] " +
+      "[--prune <MB>] [--no-alby] [--alias <name>] [--datadir <path>]",
+  );
+  process.exit(1);
+}
+const stack = generateFullNodeStack(options);
 
 const dir = join(packageRoot, "fullnode");
 for (const file of stack.files) {

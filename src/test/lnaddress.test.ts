@@ -43,6 +43,8 @@ test("refuses non-HTTPS and private-host LNURL callbacks (SSRF guard)", async (t
     ["https://localhost/pay", /suspicious/],
     ["https://router.local/pay", /suspicious/],
     ["https://[::1]/pay", /suspicious/],
+    ["https://localhost./pay", /suspicious/],
+    ["https://router/pay", /suspicious/],
   ] as const) {
     globalThis.fetch = mockLnurlFetch(cb);
     await assert.rejects(
@@ -51,4 +53,55 @@ test("refuses non-HTTPS and private-host LNURL callbacks (SSRF guard)", async (t
       `expected callback "${cb}" to be rejected`,
     );
   }
+});
+
+test("refuses addresses on local names before any request", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+  let requests = 0;
+  globalThis.fetch = (async () => {
+    requests++;
+    return Response.json({});
+  }) as typeof fetch;
+  for (const address of ["bob@router.local", "bob@metadata.google.internal"]) {
+    await assert.rejects(
+      () => resolveLightningAddress(address, 1000),
+      /suspicious/,
+    );
+  }
+  assert.equal(requests, 0);
+});
+
+test("follows redirects only to public HTTPS hosts", async (t) => {
+  const original = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = original;
+  });
+  let target = "";
+  const seen: string[] = [];
+  globalThis.fetch = (async (u: URL, init: RequestInit) => {
+    assert.equal(init.redirect, "manual");
+    seen.push(u.href);
+    if (u.hostname === "www.example.com") {
+      return Response.json({ status: "ERROR", reason: "reached" });
+    }
+    return new Response(null, { status: 302, headers: { location: target } });
+  }) as typeof fetch;
+  const resolve = () => resolveLightningAddress("user@example.com", 1000);
+
+  for (const [to, re] of [
+    ["http://127.0.0.1:8080/admin", /non-HTTPS/],
+    ["https://127.0.0.1/admin", /suspicious/],
+    ["https://router.local/", /suspicious/],
+  ] as const) {
+    target = to;
+    await assert.rejects(resolve, re);
+    assert.ok(!seen.includes(to));
+  }
+  target = "https://www.example.com/lnurlp";
+  await assert.rejects(resolve, /reached/);
+  target = "https://example.com/loop";
+  await assert.rejects(resolve, /too many redirects/);
 });

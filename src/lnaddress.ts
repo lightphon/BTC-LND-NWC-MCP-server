@@ -15,15 +15,54 @@ export interface LnAddressInvoice {
 
 const ADDRESS_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
 
-async function getJson<T>(url: string): Promise<T> {
-  const res = await fetch(url, {
-    headers: { Accept: "application/json" },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) {
-    throw new Error(`${url} responded HTTP ${res.status}`);
+/** Providers do redirect (e.g. to www), but never through long chains. */
+const MAX_REDIRECTS = 3;
+
+/**
+ * SSRF guard: the address comes from the agent, and callbacks and redirects
+ * from a remote server. Never follow any of them onto plain HTTP, IP
+ * literals, or local names.
+ */
+function assertPublicHttps(url: URL, what: string): void {
+  if (url.protocol !== "https:") {
+    throw new Error(`refusing non-HTTPS ${what}: ${url.protocol}//`);
   }
-  return (await res.json()) as T;
+  const host = url.hostname.toLowerCase().replace(/\.+$/, ""); // "localhost."
+  if (
+    !host.includes(".") || // "localhost", "router", or an IPv6 literal
+    /\.(local|localhost|internal|lan|home\.arpa)$/.test(host) ||
+    /^(\d{1,3}\.){3}\d{1,3}$/.test(host) // IPv4 literal
+  ) {
+    throw new Error(`refusing suspicious ${what} host: ${host}`);
+  }
+}
+
+async function getJson<T>(start: URL, what: string): Promise<T> {
+  const signal = AbortSignal.timeout(15_000);
+  let url = start;
+  let label = what;
+  for (let hop = 0; ; hop++) {
+    assertPublicHttps(url, label);
+    const res = await fetch(url, {
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal,
+    });
+    const location = res.headers.get("location");
+    if (res.status >= 300 && res.status < 400 && location) {
+      await res.body?.cancel();
+      if (hop >= MAX_REDIRECTS) {
+        throw new Error(`too many redirects from ${start.hostname}`);
+      }
+      url = new URL(location, url);
+      label = `${what} redirect`;
+      continue;
+    }
+    if (!res.ok) {
+      throw new Error(`${url} responded HTTP ${res.status}`);
+    }
+    return (await res.json()) as T;
+  }
 }
 
 export async function resolveLightningAddress(
@@ -50,7 +89,10 @@ export async function resolveLightningAddress(
     status?: string;
   }
   const params = await getJson<PayParams>(
-    `https://${domain}/.well-known/lnurlp/${encodeURIComponent(user)}`,
+    new URL(
+      `https://${domain}/.well-known/lnurlp/${encodeURIComponent(user)}`,
+    ),
+    "Lightning address",
   );
   if (params.status === "ERROR") {
     throw new Error(`LNURL error from ${domain}: ${params.reason}`);
@@ -70,25 +112,6 @@ export async function resolveLightningAddress(
   }
 
   const cb = new URL(params.callback);
-  // SSRF guard: the callback comes from a remote server — never follow it
-  // onto plain HTTP, IP literals, or local names.
-  if (cb.protocol !== "https:") {
-    throw new Error(
-      `refusing non-HTTPS LNURL callback from ${domain}: ${cb.protocol}//`,
-    );
-  }
-  const cbHost = cb.hostname.toLowerCase();
-  if (
-    cbHost === "localhost" ||
-    cbHost.endsWith(".local") ||
-    cbHost.endsWith(".internal") ||
-    cbHost.startsWith("[") || // IPv6 literal
-    /^(\d{1,3}\.){3}\d{1,3}$/.test(cbHost) // IPv4 literal
-  ) {
-    throw new Error(
-      `refusing suspicious LNURL callback host from ${domain}: ${cbHost}`,
-    );
-  }
   cb.searchParams.set("amount", String(amountMsat));
   if (comment && (params.commentAllowed ?? 0) >= comment.length) {
     cb.searchParams.set("comment", comment);
@@ -99,7 +122,10 @@ export async function resolveLightningAddress(
     status?: string;
     reason?: string;
   }
-  const invoiceRes = await getJson<CallbackRes>(cb.toString());
+  const invoiceRes = await getJson<CallbackRes>(
+    cb,
+    `LNURL callback from ${domain}`,
+  );
   if (invoiceRes.status === "ERROR" || !invoiceRes.pr) {
     throw new Error(
       `LNURL callback error from ${domain}: ${

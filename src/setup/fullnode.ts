@@ -11,8 +11,10 @@
  * are written with restrictive permissions and are git-ignored.
  */
 import { createHmac, randomBytes } from "node:crypto";
+import { parseArgs } from "node:util";
 
-export type FullNodeNetwork = "mainnet" | "testnet4" | "signet";
+const NETWORKS = ["mainnet", "testnet4", "signet"] as const;
+export type FullNodeNetwork = (typeof NETWORKS)[number];
 
 export interface FullNodeOptions {
   network: FullNodeNetwork;
@@ -93,12 +95,24 @@ export function rpcAuthLine(user: string, password: string, salt?: string): stri
   return `rpcauth=${user}:${s}$${hash}`;
 }
 
+/**
+ * Validate options and fill in the missing ones. A value that is present
+ * but invalid is an error, never a silent default: guessing would turn a
+ * mistyped test network into mainnet, or a mistyped prune size into an
+ * archival node.
+ */
 export function sanitizeFullNodeOptions(raw: unknown): FullNodeOptions {
   const o = raw as Partial<FullNodeOptions>;
-  const network: FullNodeNetwork =
-    o.network === "testnet4" || o.network === "signet" ? o.network : "mainnet";
-  let pruneMb = Number(o.pruneMb);
-  if (!Number.isFinite(pruneMb) || pruneMb < 0) pruneMb = 0;
+  const network = o.network ?? "mainnet";
+  if (!NETWORKS.includes(network)) {
+    throw new Error(
+      `unknown network "${String(network)}" (use ${NETWORKS.join(", ")})`,
+    );
+  }
+  let pruneMb = Number(o.pruneMb ?? 0);
+  if (!Number.isFinite(pruneMb) || pruneMb < 0) {
+    throw new Error("prune must be a number of MB, 0 or more (0 = archival)");
+  }
   if (pruneMb > 0 && pruneMb < 550) pruneMb = 550; // bitcoind minimum
   const alias = String(o.alias ?? "btc-mcp-srv node")
     .replace(/[^\x20-\x7e]/g, "")
@@ -109,6 +123,50 @@ export function sanitizeFullNodeOptions(raw: unknown): FullNodeOptions {
     withAlbyHub: o.withAlbyHub !== false,
     alias,
     dataDir: sanitizeDataDir(o.dataDir),
+  };
+}
+
+/** Parse the command line of `npm run fullnode`. Throws on any mistake. */
+export function parseFullNodeArgs(argv: string[]): FullNodeOptions {
+  const { values } = parseArgs({
+    args: argv,
+    options: {
+      network: { type: "string" },
+      prune: { type: "string", default: "80000" },
+      "no-alby": { type: "boolean", default: false },
+      alias: { type: "string" },
+      datadir: { type: "string" },
+    },
+  });
+  if (!/^\d+$/.test(values.prune)) {
+    throw new Error(
+      `--prune takes a number of MB (0 = archival), got "${values.prune}"`,
+    );
+  }
+  return sanitizeFullNodeOptions({
+    network: values.network,
+    pruneMb: Number(values.prune),
+    withAlbyHub: !values["no-alby"],
+    alias: values.alias,
+    dataDir: values.datadir,
+  });
+}
+
+/**
+ * Read back prune target and alias from generated config files, for stacks
+ * whose stack.json predates those fields.
+ */
+export function optionsFromConfigs(
+  bitcoinConfText: string,
+  lndConfText: string,
+): Partial<Pick<FullNodeOptions, "pruneMb" | "alias">> {
+  const prune = /^prune=(\d+)\s*$/m.exec(bitcoinConfText)?.[1];
+  const archival = /^txindex=1\s*$/m.test(bitcoinConfText);
+  const alias = /^alias=(.+?)\s*$/m.exec(lndConfText)?.[1];
+  return {
+    ...(prune != null ? { pruneMb: Number(prune) } : {}),
+    ...(prune == null && archival ? { pruneMb: 0 } : {}),
+    ...(alias != null ? { alias } : {}),
   };
 }
 
@@ -261,7 +319,9 @@ export function generateFullNodeStack(
       content: JSON.stringify(
         {
           network: opts.network,
+          pruneMb: opts.pruneMb,
           withAlbyHub: opts.withAlbyHub,
+          alias: opts.alias,
           dataDir: opts.dataDir,
           generatedAt: new Date().toISOString(),
         },

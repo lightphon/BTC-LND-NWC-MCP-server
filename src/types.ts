@@ -53,6 +53,8 @@ export interface Transaction {
   feeSats?: number;
   description?: string;
   settled: boolean;
+  /** "pending" may still complete; "failed" is final, no money moved. */
+  state: "settled" | "pending" | "failed";
   /** Unix timestamp (seconds). */
   timestamp: number;
 }
@@ -76,6 +78,10 @@ export interface LightningBackend {
 
   /**
    * Pay a BOLT11 invoice.
+   *
+   * Throw PaymentFailedError ONLY when it is certain that no money moved
+   * and none still can. Any other error is treated as "outcome unknown":
+   * the caller keeps the amount reserved in the spending budget.
    * @param amountSats amount override, required for zero-amount invoices.
    */
   payInvoice(opts: {
@@ -96,5 +102,13 @@ export class BackendError extends Error {
   constructor(message: string, public readonly backend: string) {
     super(`[${backend}] ${message}`);
     this.name = "BackendError";
+  }
+}
+
+/** The payment definitively failed: no money moved, retrying is safe. */
+export class PaymentFailedError extends BackendError {
+  constructor(message: string, backend: string) {
+    super(message, backend);
+    this.name = "PaymentFailedError";
   }
 }

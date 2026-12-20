@@ -26,8 +26,12 @@ export interface Settings {
 
 export type Config = Settings;
 
-const num = (name: string, fallback: number): number => {
-  const raw = process.env[name];
+const num = (
+  env: NodeJS.ProcessEnv,
+  name: string,
+  fallback: number,
+): number => {
+  const raw = env[name];
   if (raw == null || raw.trim() === "") return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 0) {
@@ -36,24 +40,24 @@ const num = (name: string, fallback: number): number => {
   return n;
 };
 
-export function loadConfig(): Settings {
-  const backend = (process.env.LN_BACKEND ?? "nwc").toLowerCase();
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Settings {
+  const backend = (env.LN_BACKEND ?? "nwc").toLowerCase();
   if (backend !== "nwc" && backend !== "lnd") {
     throw new Error(`LN_BACKEND must be "nwc" or "lnd", got "${backend}"`);
   }
   return {
     backend,
-    nwcConnectionString: process.env.NWC_CONNECTION_STRING || undefined,
-    lndRestUrl: process.env.LND_REST_URL || undefined,
-    lndMacaroonHex: process.env.LND_MACAROON_HEX || undefined,
-    lndMacaroonPath: process.env.LND_MACAROON_PATH || undefined,
-    lndTlsCertPath: process.env.LND_TLS_CERT_PATH || undefined,
+    nwcConnectionString: env.NWC_CONNECTION_STRING || undefined,
+    lndRestUrl: env.LND_REST_URL || undefined,
+    lndMacaroonHex: env.LND_MACAROON_HEX || undefined,
+    lndMacaroonPath: env.LND_MACAROON_PATH || undefined,
+    lndTlsCertPath: env.LND_TLS_CERT_PATH || undefined,
     lndSkipCertVerify:
-      (process.env.LND_SKIP_CERT_VERIFY ?? "").toLowerCase() === "true",
-    maxSendSats: num("MAX_SEND_SATS", 10_000),
-    dailyBudgetSats: num("DAILY_BUDGET_SATS", 50_000),
-    maxFeePercent: num("MAX_FEE_PERCENT", 1),
-    defaultInvoiceExpiry: num("DEFAULT_INVOICE_EXPIRY", 3600),
+      (env.LND_SKIP_CERT_VERIFY ?? "").toLowerCase() === "true",
+    maxSendSats: num(env, "MAX_SEND_SATS", 10_000),
+    dailyBudgetSats: num(env, "DAILY_BUDGET_SATS", 50_000),
+    maxFeePercent: num(env, "MAX_FEE_PERCENT", 1),
+    defaultInvoiceExpiry: num(env, "DEFAULT_INVOICE_EXPIRY", 3600),
   };
 }
 

@@ -2,10 +2,12 @@
  * Spending guards for agent-driven payments.
  *
  * Two independent limits:
- *  - per-payment cap  (MAX_SEND_SATS): no single payment may exceed it;
- *    0 disables outgoing payments entirely.
+ *  - per-payment cap  (MAX_SEND_SATS): the amount of a single payment,
+ *    routing fee excluded, may not exceed it; 0 disables outgoing
+ *    payments entirely.
  *  - rolling 24h budget (DAILY_BUDGET_SATS): total spend over the last
- *    24 hours may not exceed it; 0 disables the budget check.
+ *    24 hours, routing fees included, may not exceed it; 0 disables the
+ *    budget check.
  *
  * The budget ledger is kept in memory: it resets when the server
  * restarts. It is a guard-rail against runaway agents within a session,
@@ -43,10 +45,10 @@ export class SpendingGuard {
 
   /**
    * Throws SpendingLimitError if a payment of `amountSats` is not allowed.
-   * `amountSats` should INCLUDE the maximum routing fee, so fees can never
-   * push spending past the budget.
+   * `maxFeeSats` is the most that routing may add: it counts towards the
+   * 24h budget, so fees can never push spending past it.
    */
-  check(amountSats: number): void {
+  check(amountSats: number, maxFeeSats = 0): void {
     if (this.maxSendSats === 0) {
       throw new SpendingLimitError(
         "Outgoing payments are disabled (MAX_SEND_SATS=0).",
@@ -54,15 +56,16 @@ export class SpendingGuard {
     }
     if (amountSats > this.maxSendSats) {
       throw new SpendingLimitError(
-        `Payment of ${amountSats} sats (incl. max fee) exceeds the ` +
+        `Payment of ${amountSats} sats exceeds the ` +
           `per-payment limit of ${this.maxSendSats} sats (MAX_SEND_SATS).`,
       );
     }
     if (this.dailyBudgetSats > 0) {
       const spent = this.spentLast24h();
-      if (spent + amountSats > this.dailyBudgetSats) {
+      const total = amountSats + maxFeeSats;
+      if (spent + total > this.dailyBudgetSats) {
         throw new SpendingLimitError(
-          `Payment of ${amountSats} sats (incl. max fee) would exceed the ` +
+          `Payment of ${total} sats (incl. max fee) would exceed the ` +
             `rolling 24h budget of ${this.dailyBudgetSats} sats ` +
             `(already spent: ${spent} sats).`,
         );
@@ -76,15 +79,23 @@ export class SpendingGuard {
    * (check-then-record without a reservation would allow that, since the
    * payment itself is awaited between the two).
    *
-   * On success call `commit(actualSats)` with the real amount+fee; on
-   * failure call `release()` to return the reserved budget.
+   * On success call `commit(actualSats)` with the real amount+fee; if the
+   * payment definitively failed call `release()` to return the reserved
+   * budget. When the outcome is unknown call neither: the reservation
+   * then keeps counting as spent.
    */
-  reserve(amountSats: number): {
+  reserve(
+    amountSats: number,
+    maxFeeSats = 0,
+  ): {
     commit: (actualSats: number) => void;
     release: () => void;
   } {
-    this.check(amountSats);
-    const entry: LedgerEntry = { amountSats, timestamp: Date.now() };
+    this.check(amountSats, maxFeeSats);
+    const entry: LedgerEntry = {
+      amountSats: amountSats + maxFeeSats,
+      timestamp: Date.now(),
+    };
     this.ledger.push(entry);
     return {
       commit: (actualSats: number) => {

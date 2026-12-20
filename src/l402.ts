@@ -81,8 +81,8 @@ export function verifyPreimage(
 }
 
 export interface L402Token {
-  /** Origin the token is valid for, e.g. "https://api.example.com". */
-  origin: string;
+  /** URL the token was paid for (without fragment). */
+  url: string;
   scheme: string;
   macaroon: string;
   preimage: string;
@@ -92,34 +92,58 @@ export interface L402Token {
   acquiredAt: number;
 }
 
+/** Cache key of a URL: everything the server sees, i.e. no fragment. */
+export const resourceKey = (url: URL): string =>
+  url.origin + url.pathname + url.search;
+
 /**
- * In-memory cache of paid L402 tokens, keyed by origin, so repeat
- * requests to the same API reuse the token instead of paying again.
- * Tokens are dropped when the server rejects them with a fresh 402.
+ * In-memory cache of paid L402 tokens, one per URL, so repeat requests
+ * reuse the token instead of paying again.
+ *
+ * Whether a token also covers other URLs of the same origin is up to the
+ * server (it is encoded in the macaroon), so those tokens are offered as
+ * candidates too. A 402 on a different URL only means "not valid here":
+ * it must never discard a token that was paid for something else.
  * The cache resets when the server restarts.
  */
 export class L402TokenStore {
   private tokens = new Map<string, L402Token>();
 
-  get(origin: string): L402Token | undefined {
-    return this.tokens.get(origin);
-  }
-
   set(token: L402Token): void {
-    this.tokens.set(token.origin, token);
+    this.tokens.delete(token.url); // re-insert, so the newest comes last
+    this.tokens.set(token.url, token);
   }
 
-  delete(origin: string): boolean {
-    return this.tokens.delete(origin);
+  /** Forget the token paid for exactly this URL. */
+  delete(url: URL): boolean {
+    return this.tokens.delete(resourceKey(url));
+  }
+
+  /** Forget every token of an origin; returns how many were dropped. */
+  deleteOrigin(origin: string): number {
+    const urls = [...this.tokens.keys()].filter(
+      (u) => new URL(u).origin === origin,
+    );
+    for (const u of urls) this.tokens.delete(u);
+    return urls.length;
   }
 
   list(): L402Token[] {
     return [...this.tokens.values()];
   }
 
-  /** Authorization header value for a cached token, if any. */
-  authHeaderFor(origin: string): string | undefined {
-    const t = this.tokens.get(origin);
-    return t ? buildL402Header(t, t.preimage) : undefined;
+  /**
+   * Tokens worth trying for a URL, best first: the one paid for that very
+   * URL, then same path, then the rest of the origin, newest first.
+   */
+  candidates(url: URL, limit = 5): L402Token[] {
+    const key = resourceKey(url);
+    const rank = (t: L402Token): number =>
+      t.url === key ? 0 : new URL(t.url).pathname === url.pathname ? 1 : 2;
+    return this.list()
+      .filter((t) => new URL(t.url).origin === url.origin)
+      .reverse()
+      .sort((a, b) => rank(a) - rank(b))
+      .slice(0, limit);
   }
 }

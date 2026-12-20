@@ -8,7 +8,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Config } from "./config.js";
-import type { LightningBackend } from "./types.js";
+import type { LightningBackend, PaymentResult } from "./types.js";
+import { PaymentFailedError } from "./types.js";
 import { SpendingGuard } from "./safety.js";
 import { decodeBolt11 } from "./bolt11.js";
 import { resolveLightningAddress } from "./lnaddress.js";
@@ -16,6 +17,7 @@ import {
   L402TokenStore,
   buildL402Header,
   parseL402Challenge,
+  resourceKey,
   verifyPreimage,
 } from "./l402.js";
 
@@ -42,6 +44,9 @@ function validateL402Url(raw: string): URL {
   return url;
 }
 
+const messageOf = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
+
 const ok = (payload: unknown) => ({
   content: [
     { type: "text" as const, text: JSON.stringify(payload, null, 2) },
@@ -52,7 +57,7 @@ const fail = (err: unknown) => ({
   content: [
     {
       type: "text" as const,
-      text: `Error: ${err instanceof Error ? err.message : String(err)}`,
+      text: `Error: ${messageOf(err)}`,
     },
   ],
   isError: true,
@@ -67,6 +72,45 @@ export function registerTools(
 
   const maxFeeFor = (amountSats: number): number =>
     Math.max(1, Math.ceil((amountSats * config.maxFeePercent) / 100));
+
+  /**
+   * The single path through which money leaves: reserve budget, pay, then
+   * settle the reservation according to what really happened.
+   */
+  const payGuarded = async (opts: {
+    bolt11: string;
+    paymentHash: string;
+    amountSats: number;
+    /** Only for zero-amount invoices. */
+    setAmount?: boolean;
+  }): Promise<PaymentResult> => {
+    const { amountSats } = opts;
+    const maxFeeSats = maxFeeFor(amountSats);
+    const reservation = guard.reserve(amountSats, maxFeeSats);
+    let result: PaymentResult;
+    try {
+      result = await backend.payInvoice({
+        bolt11: opts.bolt11,
+        amountSats: opts.setAmount ? amountSats : undefined,
+        maxFeeSats,
+      });
+    } catch (err) {
+      if (err instanceof PaymentFailedError) {
+        reservation.release();
+        throw err;
+      }
+      // The money may be gone or still leave: keep the budget reserved.
+      throw new Error(
+        `${messageOf(err)}. The outcome of this payment is UNKNOWN: it may ` +
+          "still complete, so do NOT pay again. Check list_transactions " +
+          `for payment_hash ${opts.paymentHash}: retry only if its state is ` +
+          '"failed" (not being listed is no proof of failure). ' +
+          `${amountSats + maxFeeSats} sats stay reserved in the 24h budget.`,
+      );
+    }
+    reservation.commit(amountSats + result.feeSats);
+    return result;
+  };
 
   server.registerTool(
     "get_balance",
@@ -163,7 +207,8 @@ export function registerTools(
     },
     async ({ bolt11, amount_sats }) => {
       try {
-        const decoded = decodeBolt11(bolt11);
+        const invoice = bolt11.trim();
+        const decoded = decodeBolt11(invoice);
         if (decoded.expired) {
           return fail(new Error("This invoice has expired."));
         }
@@ -188,21 +233,14 @@ export function registerTools(
             ),
           );
         }
-        const maxFee = maxFeeFor(amount);
-        const reservation = guard.reserve(amount + maxFee);
-        let result;
-        try {
-          result = await backend.payInvoice({
-            bolt11,
-            amountSats: decoded.amountSats == null ? amount : undefined,
-            maxFeeSats: maxFee,
-          });
-        } catch (err) {
-          reservation.release();
-          throw err;
-        }
-        reservation.commit(amount + result.feeSats);
-        return ok(result);
+        return ok(
+          await payGuarded({
+            bolt11: invoice,
+            paymentHash: decoded.paymentHash,
+            amountSats: amount,
+            setAmount: decoded.amountSats == null,
+          }),
+        );
       } catch (err) {
         return fail(err);
       }
@@ -236,35 +274,33 @@ export function registerTools(
     },
     async ({ address, amount_sats, comment }) => {
       try {
-        const maxFee = maxFeeFor(amount_sats);
-        const reservation = guard.reserve(amount_sats + maxFee);
-        let result;
-        try {
-          const resolved = await resolveLightningAddress(
-            address,
-            amount_sats,
-            comment,
+        // Cheap early refusal, before contacting anyone. payGuarded()
+        // checks again, atomically, right before paying.
+        guard.check(amount_sats, maxFeeFor(amount_sats));
+        const resolved = await resolveLightningAddress(
+          address,
+          amount_sats,
+          comment,
+        );
+        // Never trust the remote server blindly: verify the invoice
+        // actually asks for the amount we intend to send.
+        const decoded = decodeBolt11(resolved.bolt11);
+        if (decoded.amountMsat !== amount_sats * 1000) {
+          throw new Error(
+            `Refusing to pay: ${address} returned an invoice for ` +
+              `${
+                decoded.amountMsat != null
+                  ? decoded.amountMsat / 1000
+                  : "an unspecified amount of"
+              } sats instead of the requested ${amount_sats} sats.`,
           );
-          // Never trust the remote server blindly: verify the invoice
-          // actually asks for the amount we intend to send.
-          const decoded = decodeBolt11(resolved.bolt11);
-          if (decoded.amountSats !== amount_sats) {
-            throw new Error(
-              `Refusing to pay: ${address} returned an invoice for ` +
-                `${decoded.amountSats ?? "an unspecified amount of"} sats ` +
-                `instead of the requested ${amount_sats} sats.`,
-            );
-          }
-          result = await backend.payInvoice({
-            bolt11: resolved.bolt11,
-            maxFeeSats: maxFee,
-          });
-          reservation.commit(amount_sats + result.feeSats);
-          return ok({ ...result, address, description: resolved.description });
-        } catch (err) {
-          reservation.release();
-          throw err;
         }
+        const result = await payGuarded({
+          bolt11: resolved.bolt11,
+          paymentHash: decoded.paymentHash,
+          amountSats: amount_sats,
+        });
+        return ok({ ...result, address, description: resolved.description });
       } catch (err) {
         return fail(err);
       }
@@ -277,8 +313,8 @@ export function registerTools(
       title: "Decode Lightning invoice",
       description:
         "Decode a BOLT11 invoice locally (no payment is made). Use this " +
-        "to inspect amount, description, expiry and destination before " +
-        "deciding to pay.",
+        "to inspect amount, description, payment hash, expiry and network " +
+        "before deciding to pay.",
       inputSchema: {
         bolt11: z.string().min(20).describe("The BOLT11 invoice string"),
       },
@@ -321,7 +357,8 @@ export function registerTools(
       title: "List recent transactions",
       description:
         "List recent incoming and outgoing Lightning transactions, newest " +
-        "first.",
+        'first. state is "settled", "pending" (may still complete) or ' +
+        '"failed" (final).',
       inputSchema: {
         limit: z
           .number()
@@ -383,8 +420,9 @@ export function registerTools(
         "max_sats set to the maximum you accept to pay — the invoice is " +
         "then paid over Lightning (subject to the configured spending " +
         "limits), the preimage is verified, and the request is retried " +
-        "with the L402 token. Tokens are cached per origin and reused " +
-        "automatically, so already-paid resources are not paid twice.",
+        "with the L402 token. Tokens are cached per URL, also tried on " +
+        "other URLs of the same origin, and reused automatically, so " +
+        "already-paid resources are not paid twice.",
       inputSchema: {
         url: z.string().describe("The https URL to fetch"),
         method: z
@@ -413,7 +451,6 @@ export function registerTools(
     async ({ url: rawUrl, method, headers, body, max_sats }) => {
       try {
         const url = validateL402Url(rawUrl);
-        const origin = url.origin;
         const verb = method ?? "GET";
         const extraHeaders = Object.fromEntries(
           Object.entries(headers ?? {}).filter(
@@ -422,22 +459,33 @@ export function registerTools(
         );
 
         // 1. First attempt, reusing a cached token when we have one.
-        const cachedAuth = l402Tokens.authHeaderFor(origin);
-        let res = await fetchL402(url, verb, extraHeaders, body, cachedAuth);
+        let res: Response | undefined;
+        let usedCachedToken = false;
+        for (const token of l402Tokens.candidates(url)) {
+          await res?.body?.cancel();
+          const auth = buildL402Header(token, token.preimage);
+          res = await fetchL402(url, verb, extraHeaders, body, auth);
+          if (res.status !== 402) {
+            usedCachedToken = true;
+            break;
+          }
+          // Refused where it was bought: it has expired. Refused on any
+          // other URL: it just doesn't cover this one, so keep it.
+          if (token.url === resourceKey(url)) l402Tokens.delete(url);
+        }
+        res ??= await fetchL402(url, verb, extraHeaders, body);
 
         if (res.status !== 402) {
           return ok({
             url: url.toString(),
             status: res.status,
-            usedCachedToken: Boolean(cachedAuth),
+            usedCachedToken,
             location: res.headers.get("location") ?? undefined,
             ...(await readBody(res)),
           });
         }
 
-        // 2. Got a 402 — any cached token is no longer accepted.
-        if (cachedAuth) l402Tokens.delete(origin);
-
+        // 2. Got a 402 — no cached token covers this URL.
         const wwwAuth = res.headers.get("www-authenticate") ?? "";
         const challenge = parseL402Challenge(wwwAuth);
         if (!challenge) {
@@ -495,19 +543,11 @@ export function registerTools(
 
         // 4. Pay the invoice through the configured Lightning backend,
         //    under the same spending guard as every other payment.
-        const maxFee = maxFeeFor(amount);
-        const reservation = guard.reserve(amount + maxFee);
-        let payment;
-        try {
-          payment = await backend.payInvoice({
-            bolt11: challenge.invoice,
-            maxFeeSats: maxFee,
-          });
-        } catch (err) {
-          reservation.release();
-          throw err;
-        }
-        reservation.commit(amount + payment.feeSats);
+        const payment = await payGuarded({
+          bolt11: challenge.invoice,
+          paymentHash: decoded.paymentHash,
+          amountSats: amount,
+        });
 
         if (!verifyPreimage(payment.preimage, decoded.paymentHash)) {
           return fail(
@@ -521,7 +561,7 @@ export function registerTools(
 
         // 5. Cache the token and retry the request.
         l402Tokens.set({
-          origin,
+          url: resourceKey(url),
           scheme: challenge.scheme,
           macaroon: challenge.macaroon,
           preimage: payment.preimage,
@@ -529,21 +569,30 @@ export function registerTools(
           acquiredAt: Math.floor(Date.now() / 1000),
         });
         const authHeader = buildL402Header(challenge, payment.preimage);
-        res = await fetchL402(url, verb, extraHeaders, body, authHeader);
-
-        return ok({
-          url: url.toString(),
-          status: res.status,
-          paid: {
-            amountSats: amount,
-            feeSats: payment.feeSats,
-            preimage: payment.preimage,
-            paymentHash: decoded.paymentHash,
-          },
-          tokenCachedFor: origin,
-          location: res.headers.get("location") ?? undefined,
-          ...(await readBody(res)),
-        });
+        try {
+          res = await fetchL402(url, verb, extraHeaders, body, authHeader);
+          return ok({
+            url: url.toString(),
+            status: res.status,
+            paid: {
+              amountSats: amount,
+              feeSats: payment.feeSats,
+              preimage: payment.preimage,
+              paymentHash: decoded.paymentHash,
+            },
+            tokenCachedFor: resourceKey(url),
+            location: res.headers.get("location") ?? undefined,
+            ...(await readBody(res)),
+          });
+        } catch (err) {
+          throw new Error(
+            `The payment SUCCEEDED (${amount} sats + ${payment.feeSats} fee, ` +
+              `payment_hash ${decoded.paymentHash}) but fetching the ` +
+              `resource afterwards failed: ${messageOf(err)}. The token is ` +
+              "cached: call l402_fetch again for the same URL, it will not " +
+              "be charged twice.",
+          );
+        }
       } catch (err) {
         return fail(err);
       }
@@ -555,15 +604,17 @@ export function registerTools(
     {
       title: "List cached L402 tokens",
       description:
-        "List the L402 tokens acquired in this session (origin, amount " +
-        "paid, when). Pass forget_origin to drop a token and force a new " +
-        "402 challenge on the next fetch. No payment is made.",
+        "List the L402 tokens acquired in this session (URL, amount " +
+        "paid, when). Pass forget_origin to drop all tokens of an origin " +
+        "and force a new 402 challenge on the next fetch. No payment is " +
+        "made.",
       inputSchema: {
         forget_origin: z
           .string()
           .optional()
           .describe(
-            'Origin to remove from the cache, e.g. "https://api.example.com"',
+            "Origin whose tokens are removed from the cache, " +
+              'e.g. "https://api.example.com"',
           ),
       },
     },
@@ -572,13 +623,13 @@ export function registerTools(
         let forgotten: string | undefined;
         if (forget_origin) {
           const origin = new URL(forget_origin).origin;
-          forgotten = l402Tokens.delete(origin) ? origin : undefined;
+          forgotten = l402Tokens.deleteOrigin(origin) > 0 ? origin : undefined;
         }
         return ok({
           tokens: l402Tokens
             .list()
-            .map(({ origin, scheme, amountSats, acquiredAt }) => ({
-              origin,
+            .map(({ url, scheme, amountSats, acquiredAt }) => ({
+              url,
               scheme,
               amountSats,
               acquiredAt,

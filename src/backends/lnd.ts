@@ -15,23 +15,87 @@ import type {
   PaymentResult,
   Transaction,
 } from "../types.js";
-import { BackendError } from "../types.js";
+import { BackendError, PaymentFailedError } from "../types.js";
 
 export interface LndOptions {
   restUrl: string;
   macaroonHex: string;
   tlsCertPath?: string;
   skipCertVerify?: boolean;
+  /** How long payInvoice waits for a final outcome. Default 55s. */
+  paymentWaitMs?: number;
 }
+
+/** How long LND may keep looking for a route. */
+const PAYMENT_TIMEOUT_SECONDS = 45;
+/** Just under the 60s after which MCP clients usually give up on a call. */
+const DEFAULT_PAYMENT_WAIT_MS = 55_000;
+/** Every other REST call is expected to answer quickly. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 const b64ToHex = (b64: string): string =>
   Buffer.from(b64, "base64").toString("hex");
+
+interface RpcError {
+  code?: number;
+  message?: string;
+}
+
+/** The error object of an LND response body, in either of its two shapes. */
+function parseRpcError(text: string): RpcError | undefined {
+  try {
+    const body = JSON.parse(text) as RpcError & { error?: unknown };
+    return body.error && typeof body.error === "object"
+      ? (body.error as RpcError)
+      : body;
+  } catch {
+    return undefined;
+  }
+}
+
+/** gRPC codes that leave the result open: Canceled, DeadlineExceeded, Unavailable. */
+const INCONCLUSIVE_RPC_CODES = new Set([1, 4, 14]);
+
+const isDefiniteRpcError = (err: RpcError | undefined): boolean =>
+  typeof err?.code === "number" && !INCONCLUSIVE_RPC_CODES.has(err.code);
+
+const errorCause = (err: unknown): { code?: string; message?: string } =>
+  (err as { cause?: { code?: string; message?: string } } | undefined)?.cause ??
+  {};
+
+/** True when the request cannot have reached LND at all. */
+function neverConnected(err: unknown): boolean {
+  const code = errorCause(err).code ?? "";
+  return (
+    [
+      "ECONNREFUSED",
+      "ENOTFOUND",
+      "EAI_AGAIN",
+      "EHOSTUNREACH",
+      "ENETUNREACH",
+      "UND_ERR_CONNECT_TIMEOUT",
+      "DEPTH_ZERO_SELF_SIGNED_CERT",
+      "SELF_SIGNED_CERT_IN_CHAIN",
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "CERT_HAS_EXPIRED",
+    ].includes(code) || code.startsWith("ERR_TLS_CERT_")
+  );
+}
+
+/** fetch() hides the useful part ("fetch failed") in `cause`. */
+function describeFetchError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const { code, message } = errorCause(err);
+  const detail = message || code;
+  return detail ? `${msg} (${detail})` : msg;
+}
 
 export class LndBackend implements LightningBackend {
   readonly name = "lnd";
   private baseUrl: string;
   private macaroon: string;
   private dispatcher?: Agent;
+  private paymentWaitMs: number;
 
   constructor(opts: LndOptions) {
     if (!/^[0-9a-fA-F]+$/.test(opts.macaroonHex)) {
@@ -43,6 +107,7 @@ export class LndBackend implements LightningBackend {
     }
     this.baseUrl = opts.restUrl.replace(/\/+$/, "");
     this.macaroon = opts.macaroonHex;
+    this.paymentWaitMs = opts.paymentWaitMs ?? DEFAULT_PAYMENT_WAIT_MS;
 
     if (opts.tlsCertPath) {
       this.dispatcher = new Agent({
@@ -61,6 +126,7 @@ export class LndBackend implements LightningBackend {
     body?: unknown,
   ): Promise<T> {
     let res;
+    let text: string;
     try {
       res = await undiciFetch(`${this.baseUrl}${path}`, {
         method,
@@ -70,15 +136,16 @@ export class LndBackend implements LightningBackend {
         },
         body: body ? JSON.stringify(body) : undefined,
         dispatcher: this.dispatcher,
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
+      text = await res.text();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
       throw new BackendError(
-        `cannot reach LND REST API at ${this.baseUrl}: ${msg}`,
+        `cannot reach LND REST API at ${this.baseUrl}: ` +
+          describeFetchError(err),
         this.name,
       );
     }
-    const text = await res.text();
     if (!res.ok) {
       let detail = text;
       try {
@@ -127,18 +194,19 @@ export class LndBackend implements LightningBackend {
     amountSats?: number;
     maxFeeSats?: number;
   }): Promise<PaymentResult> {
-    // Uses the router v2 synchronous-ish endpoint: it streams JSON lines;
-    // the final line contains the terminal payment state.
+    // Uses the router v2 endpoint: it streams JSON lines and the final
+    // line contains the terminal payment state.
     const body: Record<string, unknown> = {
       payment_request: opts.bolt11,
-      timeout_seconds: 60,
+      timeout_seconds: PAYMENT_TIMEOUT_SECONDS,
       fee_limit_sat: String(opts.maxFeeSats ?? 10),
     };
     if (opts.amountSats) body.amt = String(opts.amountSats);
 
-    let res;
+    let text: string;
+    let status: number;
     try {
-      res = await undiciFetch(`${this.baseUrl}/v2/router/send`, {
+      const res = await undiciFetch(`${this.baseUrl}/v2/router/send`, {
         method: "POST",
         headers: {
           "Grpc-Metadata-macaroon": this.macaroon,
@@ -146,18 +214,36 @@ export class LndBackend implements LightningBackend {
         },
         body: JSON.stringify(body),
         dispatcher: this.dispatcher,
+        // Once HTLCs are in flight LND keeps the stream open until they
+        // resolve, which a "hold invoice" can delay for hours. Stop
+        // waiting (LND carries on) and report the outcome as unknown.
+        signal: AbortSignal.timeout(this.paymentWaitMs),
       });
+      status = res.status;
+      text = await res.text();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = describeFetchError(err);
+      if (neverConnected(err)) {
+        throw new PaymentFailedError(
+          `cannot reach LND REST API at ${this.baseUrl}: ${msg}`,
+          this.name,
+        );
+      }
       throw new BackendError(
-        `cannot reach LND REST API at ${this.baseUrl}: ${msg}`,
+        `lost track of the payment while waiting for LND: ${msg}`,
         this.name,
       );
     }
-    const text = await res.text();
-    if (!res.ok) {
-      throw new BackendError(`HTTP ${res.status}: ${text}`, this.name);
+    if (status >= 400) {
+      const detail = `HTTP ${status}: ${text}`;
+      // An error from LND itself means the payment was not started. A
+      // gateway error (proxy, timeout) says nothing about what LND did.
+      throw (status < 500 && status !== 408) ||
+        isDefiniteRpcError(parseRpcError(text))
+        ? new PaymentFailedError(detail, this.name)
+        : new BackendError(detail, this.name);
     }
+
     // Each line is {"result": {...payment}} — take the last parseable one.
     interface LndPayment {
       status: string;
@@ -165,45 +251,51 @@ export class LndBackend implements LightningBackend {
       payment_preimage: string;
       value_sat: string;
       fee_sat: string;
+      fee_msat?: string;
       failure_reason?: string;
     }
     let last: LndPayment | undefined;
     for (const line of text.split("\n")) {
       const trimmed = line.trim();
       if (!trimmed) continue;
+      let parsed: { result?: LndPayment; error?: RpcError };
       try {
-        const parsed = JSON.parse(trimmed) as {
-          result?: LndPayment;
-          error?: { message?: string };
-        };
-        if (parsed.error) {
-          throw new BackendError(
-            parsed.error.message ?? "payment stream error",
-            this.name,
-          );
-        }
-        if (parsed.result) last = parsed.result;
-      } catch (err) {
-        if (err instanceof BackendError) throw err;
-        /* skip malformed line */
+        parsed = JSON.parse(trimmed) as typeof parsed;
+      } catch {
+        continue; // skip malformed line
       }
+      if (parsed.error) {
+        const msg = parsed.error.message ?? "payment stream error";
+        // Before any update the payment was rejected outright; after one
+        // it is already under way and may still settle.
+        throw !last && isDefiniteRpcError(parsed.error)
+          ? new PaymentFailedError(msg, this.name)
+          : new BackendError(msg, this.name);
+      }
+      if (parsed.result) last = parsed.result;
     }
     if (!last) {
       throw new BackendError("empty payment response from LND", this.name);
     }
-    if (last.status !== "SUCCEEDED") {
-      throw new BackendError(
-        `payment ${last.status}${
+    if (last.status === "FAILED") {
+      throw new PaymentFailedError(
+        `payment FAILED${
           last.failure_reason ? `: ${last.failure_reason}` : ""
         }`,
         this.name,
       );
     }
+    if (last.status !== "SUCCEEDED") {
+      throw new BackendError(`payment is still ${last.status}`, this.name);
+    }
     return {
       preimage: last.payment_preimage,
       paymentHash: last.payment_hash,
       amountSats: Number(last.value_sat),
-      feeSats: Number(last.fee_sat),
+      feeSats:
+        last.fee_msat != null
+          ? Math.ceil(Number(last.fee_msat) / 1000)
+          : Number(last.fee_sat),
     };
   }
 
@@ -233,6 +325,7 @@ export class LndBackend implements LightningBackend {
         invoices?: {
           r_hash: string;
           settled: boolean;
+          state?: string;
           amt_paid_sat: string;
           value: string;
           memo: string;
@@ -253,7 +346,9 @@ export class LndBackend implements LightningBackend {
         }[];
       }>(
         "GET",
-        `/v1/payments?max_payments=${limit}&reversed=true`,
+        // include_incomplete: a payment still in flight must be visible,
+        // or it looks as if it never happened and gets paid again.
+        `/v1/payments?max_payments=${limit}&reversed=true&include_incomplete=true`,
       ),
     ]);
 
@@ -265,6 +360,11 @@ export class LndBackend implements LightningBackend {
         amountSats: Number(inv.settled ? inv.amt_paid_sat : inv.value),
         description: inv.memo || undefined,
         settled: inv.settled,
+        state: inv.settled
+          ? "settled"
+          : inv.state === "CANCELED"
+            ? "failed"
+            : "pending",
         timestamp: Number(inv.settled ? inv.settle_date : inv.creation_date),
       });
     }
@@ -275,6 +375,12 @@ export class LndBackend implements LightningBackend {
         amountSats: Number(pay.value_sat),
         feeSats: Number(pay.fee_sat),
         settled: pay.status === "SUCCEEDED",
+        state:
+          pay.status === "SUCCEEDED"
+            ? "settled"
+            : pay.status === "FAILED"
+              ? "failed"
+              : "pending",
         timestamp: Number(pay.creation_date),
       });
     }
@@ -283,6 +389,8 @@ export class LndBackend implements LightningBackend {
   }
 
   async close(): Promise<void> {
-    await this.dispatcher?.close();
+    // destroy(), not close(): close() waits for pending requests, so one
+    // unanswered request would block shutdown.
+    await this.dispatcher?.destroy();
   }
 }
