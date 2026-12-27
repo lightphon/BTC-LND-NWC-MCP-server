@@ -586,7 +586,7 @@ export function registerTools(
           .optional()
           .describe("HTTP method (default GET)"),
         headers: z
-          .record(z.string())
+          .record(z.string(), z.string())
           .optional()
           .describe("Extra request headers (Authorization is managed)"),
         body: z
