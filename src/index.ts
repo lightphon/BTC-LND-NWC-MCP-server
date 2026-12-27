@@ -31,7 +31,7 @@ async function main(): Promise<void> {
   const server = new McpServer(
     {
       name: "btc-mcp-srv",
-      version: "0.5.0",
+      version: "0.5.1",
     },
     {
       instructions:
