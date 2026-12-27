@@ -1,6 +1,6 @@
 {
   "name": "btc-mcp-srv",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "MCP server that lets AI agents send and receive Bitcoin over the Lightning Network (NWC + LND), including L402 paywalled APIs. Sponsored by LIGHTPHON.com",
   "type": "module",
   "license": "MIT",
