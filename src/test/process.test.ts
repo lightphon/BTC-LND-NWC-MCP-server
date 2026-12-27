@@ -43,6 +43,15 @@ test("a missing browser opener does not crash the setup GUI", async () => {
   assert.match(r.stdout, /still alive/);
 });
 
+test("the address is shown if the opener finds no browser", async () => {
+  const r = await run(`
+    import { openBrowser } from ${JSON.stringify(pathToFileURL(dist("setup/browser.js")).href)};
+    openBrowser("http://127.0.0.1:1", { bin: process.execPath, args: ["-e", "process.exit(3)"] });
+    setTimeout(() => undefined, 1000);
+  `);
+  assert.match(r.stdout, /visit http:\/\/127\.0\.0\.1:1 yourself/);
+});
+
 test("answers pending calls, then exits when the client closes stdin", async (t) => {
   const lnd = await listen((_req, res) => {
     setTimeout(() => res.end('{"local_balance":{"sat":"42"}}'), 500);

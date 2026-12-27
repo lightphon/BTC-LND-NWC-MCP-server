@@ -100,10 +100,11 @@ test("relocated data directory rewires the bitcoind bind mount", () => {
   const compose = byPath["docker-compose.yml"].content;
   // data lives on the relocated host path...
   assert.match(compose, /- E:\/btc-data:\/home\/bitcoin\/\.bitcoin/);
-  // ...and the secret-bearing config is mounted read-only into it
+  // ...and the secret-bearing config is mounted into it, writable: the image
+  // runs chown on it and would not start otherwise
   assert.match(
     compose,
-    /- \.\/bitcoin\/bitcoin\.conf:\/home\/bitcoin\/\.bitcoin\/bitcoin\.conf:ro/,
+    /- \.\/bitcoin\/bitcoin\.conf:\/home\/bitcoin\/\.bitcoin\/bitcoin\.conf$/m,
   );
   // config file is still generated in the repo as the mount source
   assert.ok(byPath["bitcoin/bitcoin.conf"]);
@@ -120,7 +121,7 @@ test("invalid options are errors, never silent defaults", () => {
       network,
     );
   }
-  for (const pruneMb of ["20gb", NaN, -1]) {
+  for (const pruneMb of ["20gb", "", NaN, -1]) {
     assert.throws(() => sanitizeFullNodeOptions({ pruneMb }), /prune must be/);
   }
 });

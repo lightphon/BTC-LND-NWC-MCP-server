@@ -27,8 +27,8 @@ export interface LndOptions {
   paymentWaitMs?: number;
 }
 
-/** How long LND may keep looking for a route. */
-const PAYMENT_TIMEOUT_SECONDS = 45;
+/** LND stops looking for a route this long before we stop waiting for it. */
+const ROUTING_MARGIN_SECONDS = 10;
 /** Just under the 60s after which MCP clients usually give up on a call. */
 const DEFAULT_PAYMENT_WAIT_MS = 55_000;
 /** Every other REST call is expected to answer quickly. */
@@ -219,12 +219,17 @@ export class LndBackend implements LightningBackend {
     bolt11: string;
     amountSats?: number;
     maxFeeSats?: number;
+    waitMs?: number;
   }): Promise<PaymentResult> {
+    const waitMs = Math.min(this.paymentWaitMs, opts.waitMs ?? Infinity);
     // Uses the router v2 endpoint: it streams JSON lines and the final
     // line contains the terminal payment state.
     const body: Record<string, unknown> = {
       payment_request: opts.bolt11,
-      timeout_seconds: PAYMENT_TIMEOUT_SECONDS,
+      timeout_seconds: Math.max(
+        5,
+        Math.round(waitMs / 1000) - ROUTING_MARGIN_SECONDS,
+      ),
       fee_limit_sat: String(opts.maxFeeSats ?? 10),
     };
     if (opts.amountSats) body.amt = String(opts.amountSats);
@@ -243,7 +248,7 @@ export class LndBackend implements LightningBackend {
         // Once HTLCs are in flight LND keeps the stream open until they
         // resolve, which a "hold invoice" can delay for hours. Stop
         // waiting (LND carries on) and report the outcome as unknown.
-        signal: AbortSignal.timeout(this.paymentWaitMs),
+        signal: AbortSignal.timeout(waitMs),
       });
       status = res.status;
       text = await res.text();

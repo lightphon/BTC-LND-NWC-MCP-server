@@ -16,10 +16,14 @@ export function openBrowser(url: string, cmd = opener(url)): void {
     detached: true,
     windowsHide: true,
   });
+  const failed = (): void =>
+    console.log(`  Could not open a browser: visit ${url} yourself.\n`);
   // A missing opener (e.g. a server without xdg-open) is reported through
   // this event, not thrown, and would crash the process if unhandled.
-  child.on("error", () => {
-    console.log(`  Could not open a browser: visit ${url} yourself.\n`);
+  child.on("error", failed);
+  // An opener that finds no browser or no screen just says so and exits
+  child.on("exit", (code) => {
+    if (code) failed();
   });
   child.unref();
 }

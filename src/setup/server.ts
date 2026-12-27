@@ -11,7 +11,13 @@
  * no data anywhere except your own wallet backend during "Test".
  */
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { SETUP_PAGE } from "./page.js";
 import { openBrowser } from "./browser.js";
@@ -99,6 +105,7 @@ function handleSave(res: ServerResponse, raw: string): void {
       ? readFileSync(envFilePath, "utf8")
       : "";
     writeFileSync(envFilePath, renderEnv(settings, previous), { mode: 0o600 });
+    chmodSync(envFilePath, 0o600); // `mode` is ignored if the file existed
     json(res, 200, { ok: true, path: envFilePath });
   } catch (err) {
     json(res, 200, {

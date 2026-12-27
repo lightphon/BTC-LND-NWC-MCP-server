@@ -65,6 +65,10 @@ async function main(): Promise<void> {
   };
   process.on("SIGINT", () => void shutdown("received SIGINT"));
   process.on("SIGTERM", () => void shutdown("received SIGTERM"));
+  // A wallet reply that can't be decrypted makes the NWC library reject a
+  // promise nobody can catch. By default that ends the process, possibly in
+  // the middle of a payment; the call itself ends with its own timeout.
+  process.on("unhandledRejection", (err) => log("unexpected error:", err));
 
   const transport = new StdioServerTransport();
   const idle = trackRequests(transport);

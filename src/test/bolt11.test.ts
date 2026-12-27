@@ -52,3 +52,7 @@ test("a payee written in the invoice must have signed it", () => {
   });
   assert.equal(decodeBolt11(impostor.bolt11).destination, null);
 });
+
+test("an amount of zero is no amount", () => {
+  assert.equal(decodeBolt11(makeInvoice(0).bolt11).amountSats, null);
+});

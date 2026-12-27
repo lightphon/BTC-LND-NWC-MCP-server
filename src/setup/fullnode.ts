@@ -110,7 +110,8 @@ export function sanitizeFullNodeOptions(raw: unknown): FullNodeOptions {
     );
   }
   let pruneMb = Number(o.pruneMb ?? 0);
-  if (!Number.isFinite(pruneMb) || pruneMb < 0) {
+  const empty = String(o.pruneMb ?? 0).trim() === ""; // would count as 0
+  if (empty || !Number.isFinite(pruneMb) || pruneMb < 0) {
     throw new Error("prune must be a number of MB, 0 or more (0 = archival)");
   }
   if (pruneMb > 0 && pruneMb < 550) pruneMb = 550; // bitcoind minimum
@@ -242,12 +243,13 @@ function dockerCompose(opts: FullNodeOptions): string {
   const macaroonPath = `/lnd/data/chain/bitcoin/${opts.network}/admin.macaroon`;
   // When the data directory is relocated off the default ./bitcoin, the
   // generated (secret-bearing) bitcoin.conf still lives in the repo under
-  // fullnode/bitcoin/ — mount it read-only into the relocated directory so
-  // bitcoind picks it up without copying secrets around.
+  // fullnode/bitcoin/ — mount it into the relocated directory so bitcoind
+  // picks it up without copying secrets around. Not read-only: the image
+  // runs chown on everything in there and exits if that fails.
   const dataMounts = [`      - ${opts.dataDir}:/home/bitcoin/.bitcoin`];
   if (opts.dataDir !== DEFAULT_DATA_DIR) {
     dataMounts.push(
-      "      - ./bitcoin/bitcoin.conf:/home/bitcoin/.bitcoin/bitcoin.conf:ro",
+      "      - ./bitcoin/bitcoin.conf:/home/bitcoin/.bitcoin/bitcoin.conf",
     );
   }
   const lines = [

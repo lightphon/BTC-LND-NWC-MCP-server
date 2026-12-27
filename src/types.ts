@@ -91,11 +91,13 @@ export interface LightningBackend {
    * and none still can. Any other error is treated as "outcome unknown":
    * the caller keeps the amount reserved in the spending budget.
    * @param amountSats amount override, required for zero-amount invoices.
+   * @param waitMs report the outcome as unknown if it takes longer.
    */
   payInvoice(opts: {
     bolt11: string;
     amountSats?: number;
     maxFeeSats?: number;
+    waitMs?: number;
   }): Promise<PaymentResult>;
 
   lookupInvoice(opts: { paymentHash: string }): Promise<InvoiceStatus>;

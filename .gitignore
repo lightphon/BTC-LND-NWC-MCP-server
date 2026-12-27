@@ -4,9 +4,7 @@ dist/
 *.log
 .DS_Store
 
-# Generated full-node stack (contains credentials) and node data
-fullnode/docker-compose.yml
-fullnode/stack.json
-fullnode/bitcoin/
-fullnode/lnd/
-fullnode/albyhub/
+# Generated full-node stack (contains credentials) and node data, wherever
+# --datadir puts it
+fullnode/*
+!fullnode/README.md

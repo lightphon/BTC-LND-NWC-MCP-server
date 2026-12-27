@@ -4,6 +4,7 @@
  * user@domain.com → https://domain.com/.well-known/lnurlp/user
  * → LNURL-pay callback → BOLT11 invoice for the requested amount.
  */
+import { readText } from "./http.js";
 
 export interface LnAddressInvoice {
   bolt11: string;
@@ -17,6 +18,9 @@ const ADDRESS_RE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
 
 /** Providers do redirect (e.g. to www), but never through long chains. */
 const MAX_REDIRECTS = 3;
+
+/** Ample, even with a picture in the metadata. */
+const MAX_RESPONSE_CHARS = 1_000_000;
 
 /**
  * SSRF guard: the address comes from the agent, and callbacks and redirects
@@ -61,7 +65,9 @@ async function getJson<T>(start: URL, what: string): Promise<T> {
     if (!res.ok) {
       throw new Error(`${url} responded HTTP ${res.status}`);
     }
-    return (await res.json()) as T;
+    const { text, truncated } = await readText(res, MAX_RESPONSE_CHARS);
+    if (truncated) throw new Error(`${url} sent too much data`);
+    return JSON.parse(text) as T;
   }
 }
 
@@ -70,7 +76,9 @@ export async function resolveLightningAddress(
   amountSats: number,
   comment?: string,
 ): Promise<LnAddressInvoice> {
-  const trimmed = address.trim();
+  // Lowercase by definition (LUD-16), and what the allowlist compares: "Bob"
+  // must not reach a different account than "bob".
+  const trimmed = address.trim().toLowerCase();
   if (!ADDRESS_RE.test(trimmed)) {
     throw new Error(
       `"${address}" is not a valid Lightning address (expected user@domain)`,

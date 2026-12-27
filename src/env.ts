@@ -7,7 +7,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Absolute path to the package root (the directory containing package.json). */
@@ -18,10 +18,15 @@ export const packageRoot = join(
 
 export const envFilePath = join(packageRoot, ".env");
 
+/** "~/x" as a shell would read it: no shell sees the values of a .env file
+ *  or an MCP client config. */
+export const expandHome = (path: string): string =>
+  path.replace(/^~(?=$|[\\/])/, () => homedir());
+
 /** Where the spending ledger lives: outside the package, so that updating
  *  or reinstalling it doesn't reset the budget. */
 export const dataDir = (env: NodeJS.ProcessEnv = process.env): string =>
-  env.BTC_MCP_DATA_DIR?.trim() || join(homedir(), ".btc-mcp-srv");
+  normalize(expandHome(env.BTC_MCP_DATA_DIR?.trim() || "~/.btc-mcp-srv"));
 
 /** Parse the content of a .env file into key/value pairs. */
 export function parseEnv(content: string): Record<string, string> {
