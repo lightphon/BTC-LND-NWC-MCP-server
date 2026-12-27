@@ -178,6 +178,30 @@ test("an approval covers one amount and recipient only", async () => {
   });
   assert.match(other.text, /Nothing was paid yet/);
   assert.equal(lnd.attempts.length, 0);
+
+  // an invoice without amount can be paid with any
+  const open = lnd.invoice(0).bolt11;
+  const pay = (amount_sats: number) =>
+    t.call("pay_invoice", { bolt11: open, amount_sats });
+  await pay(200);
+  await post(t.urls[2], "approve");
+  assert.match((await pay(4_000)).text, /Nothing was paid yet/);
+  assert.equal(lnd.attempts.length, 0);
+  assert.equal((await pay(200)).isError, false);
+});
+
+test("waiting for approval leaves less time to the payment", async () => {
+  const b = backend();
+  let waitMs = 0;
+  b.payInvoice = async (opts) => {
+    waitMs = opts.waitMs ?? Infinity;
+    return { preimage: "", paymentHash: "", amountSats: 500, feeSats: 0 };
+  };
+  const t = await connectTools(b, LIMIT, {
+    openUrl: (url) => void setTimeout(() => void post(url, "approve"), 300),
+  });
+  await t.call("pay_invoice", { bolt11: lnd.invoice(500_000).bolt11 });
+  assert.ok(waitMs > 50_000 && waitMs <= 54_700, String(waitMs));
 });
 
 test("declining on the page stops the payment", async () => {

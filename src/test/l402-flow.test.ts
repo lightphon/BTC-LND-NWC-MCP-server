@@ -9,12 +9,24 @@ import { FakeLnd, connectTools, listen } from "./helpers.js";
  */
 async function setup(t: { after: (fn: () => void) => void }) {
   const lnd = await new FakeLnd().start();
-  const state = { expired: new Set<string>(), dropPaid: false, paid: 0 };
+  const state = {
+    expired: new Set<string>(),
+    dropPaid: false,
+    /** Never stops sending /a. */
+    endless: false,
+  };
   const api = await listen((req, res) => {
     const item = req.url?.startsWith("/free/") ? "a" : req.url!.slice(1, 2);
     const auth = req.headers.authorization;
     if (auth?.startsWith(`L402 mac-${item}:`) && !state.expired.has(item)) {
       if (state.dropPaid) return void res.socket?.destroy();
+      if (state.endless) {
+        const send = (): void => {
+          while (!res.destroyed && res.write("x".repeat(65_536)));
+        };
+        res.on("drain", send);
+        return send();
+      }
       return res.end(`content of ${req.url}`);
     }
     const inv = lnd.invoice(item === "a" ? 1_000_000 : 500_000);
@@ -84,6 +96,43 @@ test("a failure after paying says so, and a retry is free", async (t) => {
   s.state.dropPaid = false;
   assert.equal((await s.fetch("/a", 1000)).data.body, "content of /a");
   assert.equal(s.lnd.attempts.length, 1);
+});
+
+test("a server that takes the money and nothing else is paid once", async (t) => {
+  const s = await setup(t);
+  s.state.expired.add("a");
+  const first = await s.fetch("/a", 1000);
+  assert.match(first.text, /payment SUCCEEDED.*still asks for payment/);
+  assert.match((await s.fetch("/a", 1000)).text, /Not paying again: 1000 sats/);
+  assert.equal((await s.fetch("/a")).data.paymentRequired, true); // still a quote
+  assert.equal(s.lnd.attempts.length, 1);
+
+  s.state.expired.clear(); // it was only slow to notice the payment
+  assert.equal((await s.fetch("/a", 1000)).data.body, "content of /a");
+  s.state.expired.add("a"); // now it really has expired
+  await s.fetch("/a", 1000);
+  assert.equal(s.lnd.attempts.length, 2);
+
+  await s.forget(); // the user's way out
+  await s.fetch("/a", 1000);
+  assert.equal(s.lnd.attempts.length, 3);
+});
+
+test("the same URL is not bought twice at the same time", async (t) => {
+  const s = await setup(t);
+  const both = await Promise.all([s.fetch("/a", 1000), s.fetch("/a", 1000)]);
+  assert.equal(s.lnd.attempts.length, 1);
+  assert.match(both.find((r) => r.isError)!.text, /already being paid/);
+  assert.equal((await s.fetch("/a", 1000)).data.body, "content of /a");
+  assert.equal(s.lnd.attempts.length, 1);
+});
+
+test("a response without end is cut off", async (t) => {
+  const s = await setup(t);
+  s.state.endless = true;
+  const r = await s.fetch("/a", 1000);
+  assert.equal(r.data.body.length, 100_000);
+  assert.equal(r.data.bodyTruncated, true);
 });
 
 test("forget_origin drops every token of the origin", async (t) => {

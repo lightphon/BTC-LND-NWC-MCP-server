@@ -74,6 +74,36 @@ test("refuses addresses on local names before any request", async (t) => {
   assert.equal(requests, 0);
 });
 
+test("asks for the lowercase address, which the allowlist has checked", async (t) => {
+  const seen: string[] = [];
+  t.mock.method(globalThis, "fetch", async (u: URL) => {
+    seen.push(u.href);
+    return Response.json({ status: "ERROR", reason: "stop" });
+  });
+  await assert.rejects(resolveLightningAddress(" Bob@Example.com", 1000), /stop/);
+  assert.deepEqual(seen, ["https://example.com/.well-known/lnurlp/bob"]);
+});
+
+test("gives up on a server that sends too much", async (t) => {
+  let sent = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    const chunk = new TextEncoder().encode(" ".repeat(100_000));
+    return new Response(
+      new ReadableStream({
+        pull(c) {
+          sent++;
+          c.enqueue(chunk);
+        },
+      }),
+    );
+  });
+  await assert.rejects(
+    resolveLightningAddress("bob@example.com", 1000),
+    /too much data/,
+  );
+  assert.ok(sent < 20, String(sent));
+});
+
 test("follows redirects only to public HTTPS hosts", async (t) => {
   const original = globalThis.fetch;
   t.after(() => {

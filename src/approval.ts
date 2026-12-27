@@ -35,8 +35,8 @@ export interface ApprovalRequest {
 export type Answer = "approved" | "declined" | "unanswered" | "waiting";
 
 const ELICITATION_TIMEOUT_MS = 5 * 60 * 1000;
-/** Per call, below the 60s after which many clients give up on a tool. */
-const BROWSER_WAIT_MS = 45 * 1000;
+/** Per call; leaves time to pay before clients give up on a tool (60s). */
+const BROWSER_WAIT_MS = 40 * 1000;
 /** How long a page can be answered, and the answer be used. */
 const BROWSER_TTL_MS = 10 * 60 * 1000;
 
@@ -61,10 +61,15 @@ export class Approver {
     this.browser = new BrowserApprovals(openUrl, browserWaitMs);
   }
 
-  ask(req: ApprovalRequest, signal: AbortSignal): Promise<Answer> {
+  /** @param elapsedMs how much of its time the call has used already */
+  ask(
+    req: ApprovalRequest,
+    signal: AbortSignal,
+    elapsedMs = 0,
+  ): Promise<Answer> {
     return this.server.getClientCapabilities()?.elicitation?.form
       ? this.askClient(req, signal)
-      : this.browser.ask(req, signal);
+      : this.browser.ask(req, signal, elapsedMs);
   }
 
   private async askClient(
@@ -137,7 +142,11 @@ class BrowserApprovals {
     private readonly waitMs = BROWSER_WAIT_MS,
   ) {}
 
-  async ask(req: ApprovalRequest, signal: AbortSignal): Promise<Answer> {
+  async ask(
+    req: ApprovalRequest,
+    signal: AbortSignal,
+    elapsedMs: number,
+  ): Promise<Answer> {
     const entry = this.find(req.key) ?? (await this.create(req));
 
     let timer: NodeJS.Timeout | undefined;
@@ -146,7 +155,7 @@ class BrowserApprovals {
       entry.done,
       new Promise<void>((resolve) => {
         stop = resolve;
-        timer = setTimeout(resolve, this.waitMs);
+        timer = setTimeout(resolve, Math.max(0, this.waitMs - elapsedMs));
         signal.addEventListener("abort", stop);
       }),
     ]);

@@ -277,11 +277,11 @@ export const SETUP_PAGE = /* html */ `<!DOCTYPE html>
       <b>NWC</b>: with Alby Hub from this stack, open
       <a href="http://localhost:8029" target="_blank" rel="noopener">localhost:8029</a>
       once synced, create a connection (set a budget!) and paste the string here.
-      NWC also works with hosted wallets (Alby, coinos…) if you skipped the full node.
+      NWC also works with hosted wallets (Alby, Rizful, coinos…) if you skipped the full node.
       <b>LND</b>: click “Use this node” to auto-fill from the stack.</div>
     <div class="seg">
       <button id="segNwc" onclick="setBackend('nwc')">Nostr Wallet Connect
-        <small>Alby Hub (this node or hosted), coinos…</small></button>
+        <small>Alby Hub (this node or hosted), Rizful, coinos…</small></button>
       <button id="segLnd" onclick="setBackend('lnd')">LND (REST)
         <small>This stack's LND or any LND node</small></button>
     </div>
@@ -350,7 +350,7 @@ export const SETUP_PAGE = /* html */ `<!DOCTYPE html>
     <h2>Step 7 · Add to your MCP client</h2>
     <div class="sub">Paste this into <code>claude_desktop_config.json</code>
       under <b>mcpServers</b> (or the equivalent for your MCP client), then
-      restart the client. Your agents get all 7 Lightning tools.</div>
+      restart the client. Your agents get all the Lightning tools.</div>
     <div class="jsonbar">
       <span class="pill"></span>
       <span>
@@ -455,7 +455,7 @@ async function genFullnode() {
   try {
     const r = await api('/api/fullnode', {
       network: $('fnNetwork').value,
-      pruneMb: Number($('fnPrune').value || 0),
+      pruneMb: $('fnPrune').value,
       withAlbyHub: $('fnAlby').checked,
       alias: $('fnAlias').value,
       dataDir: $('fnDataDir').value,
@@ -707,7 +707,7 @@ function collect() {
     lndTlsCertPath: $('lndCert').value.trim(),
     lndSkipCertVerify: $('lndSkip').checked,
     maxSendSats: Number($('maxSend').value || 0),
-    dailyBudgetSats: Number($('daily').value || 0),
+    dailyBudgetSats: Number($('daily').value || 50000), // empty is not "no budget"
     maxFeePercent: Number($('fee').value || 0),
     defaultInvoiceExpiry: Number($('expiry').value || 3600),
     confirmAboveSats: $('confirmAbove').value.trim(),
@@ -734,6 +734,14 @@ async function testConn() {
 }
 
 async function save() {
+  // A mistyped number reads as empty, which can mean "never ask"
+  const wrong = [...document.querySelectorAll('#s6 input[type=number]')]
+    .find((el) => el.validity.badInput);
+  if (wrong) {
+    setStat('status', 'err', '✗ Not saved: "' + wrong.labels[0].textContent + '" is not a number.');
+    wrong.focus();
+    return;
+  }
   busy($('btnSave'), true);
   try {
     const r = await api('/api/save', collect());

@@ -12,7 +12,7 @@
 
 ## Features
 
-- **Two backends, one interface** — connect via **NWC (Nostr Wallet Connect)** to almost any modern wallet (Alby Hub, coinos, Primal, LNbits, …) or directly to your own **LND node** over REST. Adding more backends is a single file.
+- **Two backends, one interface** — connect via **NWC (Nostr Wallet Connect)** to almost any modern wallet (Alby Hub, [Rizful](https://rizful.com), coinos, Primal, LNbits, …) or directly to your own **LND node** over REST. Adding more backends is a single file.
 - **Spending guard-rails built for agents** — a per-payment cap (`MAX_SEND_SATS`), a rolling 24-hour budget (`DAILY_BUDGET_SATS`), and a routing-fee ceiling (`MAX_FEE_PERCENT`). The budget survives restarts. Set `MAX_SEND_SATS=0` for a receive-only wallet.
 - **You stay in charge** — ask a person before larger payments (`CONFIRM_ABOVE_SATS`) and restrict who can be paid at all (`ALLOWED_RECIPIENTS`).
 - **Trust, but verify** — invoices are decoded locally before paying; expired invoices are rejected; Lightning-address invoices are checked against the requested amount so a malicious LNURL server can't inflate the charge.
@@ -45,7 +45,7 @@ The flow is deliberately two-step so the agent always sees the price before spen
 1. `l402_fetch { url }` — never pays. Returns the resource if it's free (or a token is already cached), otherwise the quote: amount in sats, description, invoice.
 2. `l402_fetch { url, max_sats }` — pays only if the invoiced amount is ≤ `max_sats` **and** within `MAX_SEND_SATS` / `DAILY_BUDGET_SATS`, verifies that `sha256(preimage) == payment_hash`, caches the token, and returns the resource.
 
-Tokens are cached per URL and also tried on other URLs of the same origin, in case the server sells access to more than one resource at a time. Asking for the price of one URL never discards a token paid for another.
+Tokens are cached per URL and also tried on other URLs of the same origin, in case the server sells access to more than one resource at a time. Asking for the price of one URL never discards a token paid for another. If a server takes the money but never accepts the token, the URL is not paid again until the token is dropped with `l402_tokens`.
 
 Works with both backends (LND and NWC) — payment goes through the exact same code path and spending guard as `pay_invoice`.
 
@@ -77,7 +77,14 @@ Prefer doing it by hand? Configure via environment variables:
 
 ### Option A — NWC (recommended)
 
-Get a connection string from your wallet (in Alby Hub: *Connections → Add connection*; set a wallet-side budget while you're there). Then add to your MCP client config, e.g. `claude_desktop_config.json`:
+Get a connection string from your wallet, for example:
+
+- **Alby Hub**: *Connections → Add connection*.
+- **[Rizful](https://rizful.com)**, a hosted wallet that runs in the browser: *NWC* in the main menu, then create a code that can send and receive ([step by step](https://docs.megalithic.me/using-rizful/get-send-and-receive-nwc-code-from-rizful)).
+
+Set a wallet-side budget while you're there. A hosted wallet holds the funds for you, so keep only small amounts in it.
+
+Then add the string to your MCP client config, e.g. `claude_desktop_config.json`:
 
 ```json
 {
@@ -134,7 +141,7 @@ Restart your MCP client and ask the agent something like: *"Create an invoice fo
 ## Run your own full node (optional)
 
 Don't want to depend on a hosted wallet or someone else's node? The setup
-GUI (section *5 · Your own full node*) — or `npm run fullnode` — generates a
+GUI (steps 1–5) — or `npm run fullnode` — generates a
 Docker Compose stack in [`fullnode/`](fullnode/README.md) that runs on the
 same device:
 

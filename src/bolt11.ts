@@ -107,7 +107,8 @@ export function decodeBolt11(bolt11: string): DecodedInvoice {
     decoded.sections.find((s) => s.name === name);
 
   const rawAmount = section("amount")?.value;
-  const amountMsat = rawAmount != null ? Number(rawAmount) : null;
+  // An amount written as 0 leaves it to the payer just like none at all
+  const amountMsat = Number(rawAmount ?? 0) || null;
   const timestamp = Number(section("timestamp")?.value ?? 0);
   const expiry = Number(section("expiry")?.value ?? decoded.expiry ?? 3600);
   const expiresAt = timestamp + expiry;

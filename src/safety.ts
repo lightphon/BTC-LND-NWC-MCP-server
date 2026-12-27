@@ -127,7 +127,15 @@ export class SpendingGuard {
     };
     return {
       commit: (actualSats) =>
-        quietly(() => this.ledger.markSpent(id, actualSats)),
+        quietly(() => {
+          // Paid already: some wallets answer that with the first payment's
+          // proof. An invoice can only be paid once, so count it once.
+          if (paymentHash && this.ledger.isSpent(paymentHash)) {
+            this.ledger.remove(id);
+          } else {
+            this.ledger.markSpent(id, actualSats);
+          }
+        }),
       release: () => quietly(() => this.ledger.remove(id)),
     };
   }

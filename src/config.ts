@@ -10,6 +10,7 @@ import { readFileSync } from "node:fs";
 import type { LightningBackend } from "./types.js";
 import { NwcBackend } from "./backends/nwc.js";
 import { LndBackend } from "./backends/lnd.js";
+import { expandHome } from "./env.js";
 import { splitRecipients } from "./recipients.js";
 
 export interface Settings {
@@ -104,7 +105,9 @@ export function createBackend(settings: Settings): LightningBackend {
     case "lnd": {
       let macaroonHex = settings.lndMacaroonHex ?? "";
       if (!macaroonHex && settings.lndMacaroonPath) {
-        macaroonHex = readFileSync(settings.lndMacaroonPath).toString("hex");
+        macaroonHex = readFileSync(
+          expandHome(settings.lndMacaroonPath),
+        ).toString("hex");
       }
       if (!settings.lndRestUrl || !macaroonHex) {
         throw new Error(
@@ -115,7 +118,9 @@ export function createBackend(settings: Settings): LightningBackend {
       return new LndBackend({
         restUrl: settings.lndRestUrl,
         macaroonHex,
-        tlsCertPath: settings.lndTlsCertPath || undefined,
+        tlsCertPath: settings.lndTlsCertPath
+          ? expandHome(settings.lndTlsCertPath)
+          : undefined,
         skipCertVerify: settings.lndSkipCertVerify ?? false,
       });
     }

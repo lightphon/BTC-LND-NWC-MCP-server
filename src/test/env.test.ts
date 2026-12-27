@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../config.js";
-import { parseEnv, withDotEnv } from "../env.js";
+import { dataDir, expandHome, parseEnv, withDotEnv } from "../env.js";
 import { renderEnv, sanitizeSettings } from "../setup/settings.js";
 
 test("parses key=value pairs", () => {
@@ -30,6 +30,13 @@ test("keeps = characters inside values", () => {
 test("handles CRLF line endings (Windows)", () => {
   const parsed = parseEnv("A=1\r\nB=2\r\n");
   assert.deepEqual(parsed, { A: "1", B: "2" });
+});
+
+test("~ is the home directory, as in a shell", () => {
+  assert.equal(dataDir({ BTC_MCP_DATA_DIR: "~/btc" }), join(homedir(), "btc"));
+  assert.equal(dataDir({}), join(homedir(), ".btc-mcp-srv"));
+  assert.equal(expandHome("/data/~x"), "/data/~x");
+  assert.equal(expandHome("~x/data"), "~x/data");
 });
 
 test("the setup GUI sees what it has just saved", (t) => {

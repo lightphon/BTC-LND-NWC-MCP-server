@@ -20,8 +20,8 @@ no third-party wallet.
 
 ## 1. Generate the stack
 
-Run `npm run setup` in the project root and use section **5 · Your own
-full node** — or from the command line:
+Run `npm run setup` in the project root and use **step 2 · Generate the
+node stack** — or from the command line:
 
 ```bash
 npm run fullnode -- --network mainnet --prune 80000
@@ -49,8 +49,8 @@ npm run fullnode -- --network mainnet --datadir /mnt/ssd/bitcoin  # Linux/macOS
 
 Create the folder first. When the data directory is relocated, the
 generated `bitcoin.conf` still lives in `fullnode/bitcoin/` and is
-mounted **read-only** into the container, so your RPC credentials are
-never copied around.
+mounted into the container from there, so your RPC credentials are never
+copied around.
 
 **To change the folder later**, set the new path in step 2 (or rerun the
 CLI with a new `--datadir`) and regenerate. Then stop the stack

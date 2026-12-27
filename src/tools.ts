@@ -13,16 +13,32 @@ import { PaymentFailedError } from "./types.js";
 import { Approver } from "./approval.js";
 import { BudgetExceededError, SpendingGuard } from "./safety.js";
 import { decodeBolt11, type DecodedInvoice } from "./bolt11.js";
+import { readText } from "./http.js";
 import type { Ledger } from "./ledger.js";
 import { Allowlist, describeRecipient, type Recipient } from "./recipients.js";
 import { resolveLightningAddress } from "./lnaddress.js";
 import {
   L402TokenStore,
+  type L402Token,
   buildL402Header,
   parseL402Challenge,
   resourceKey,
   verifyPreimage,
 } from "./l402.js";
+
+/**
+ * MCP clients usually give up on a call after 60s. The agent would then not
+ * learn what became of the payment and might make it again, so be done
+ * before that, whatever else the call has spent time on.
+ */
+const CALL_MS = 55_000;
+
+/** How long a payment may take in a call that began at `startedAt`. */
+function paymentWaitMs(startedAt: number): number {
+  const left = CALL_MS - (Date.now() - startedAt);
+  // Nobody has given up although the time is over: a patient client
+  return left > 0 ? left : CALL_MS;
+}
 
 /** Max characters of a response body returned to the agent. */
 const L402_MAX_BODY_CHARS = 100_000;
@@ -120,6 +136,7 @@ export function registerTools(
   const requireApproval = async (
     req: Parameters<Approver["ask"]>[0],
     signal: AbortSignal,
+    startedAt: number,
   ): Promise<void> => {
     if (
       config.confirmAboveSats == null ||
@@ -127,7 +144,7 @@ export function registerTools(
     ) {
       return;
     }
-    switch (await approver.ask(req, signal)) {
+    switch (await approver.ask(req, signal, Date.now() - startedAt)) {
       case "approved":
         return;
       case "declined":
@@ -164,9 +181,12 @@ export function registerTools(
     recipient: Recipient;
     /** Shown when asking for approval. Default: the invoice's own. */
     description?: string;
-    /** Same key = same payment, as far as an approval is concerned. */
+    /** Same key = same payment, as far as an approval is concerned: it has
+     *  to cover everything that the user is asked to approve. */
     approvalKey: string;
     signal: AbortSignal;
+    /** When the tool was called. */
+    startedAt: number;
   }): Promise<PaymentResult> => {
     const { amountSats, decoded, signal } = opts;
     const { paymentHash } = decoded;
@@ -181,6 +201,7 @@ export function registerTools(
         description: opts.description || decoded.description,
       },
       signal,
+      opts.startedAt,
     );
     // Nobody is waiting for the result any more: don't pay behind their back
     if (signal.aborted) throw new Error("Cancelled; nothing was paid.");
@@ -192,6 +213,7 @@ export function registerTools(
         bolt11: opts.bolt11,
         amountSats: opts.setAmount ? amountSats : undefined,
         maxFeeSats,
+        waitMs: paymentWaitMs(opts.startedAt),
       });
     } catch (err) {
       if (err instanceof PaymentFailedError) {
@@ -325,6 +347,7 @@ export function registerTools(
       },
     },
     async ({ bolt11, amount_sats }, { signal }) => {
+      const startedAt = Date.now();
       try {
         const invoice = bolt11.trim();
         const decoded = decodeBolt11(invoice);
@@ -359,8 +382,10 @@ export function registerTools(
             amountSats: amount,
             setAmount: decoded.amountSats == null,
             recipient: { kind: "invoice", nodeKey: decoded.destination },
-            approvalKey: decoded.paymentHash,
+            // Not just the hash: that can be the same in another invoice
+            approvalKey: `${invoice} ${amount}`,
             signal,
+            startedAt,
           }),
         );
       } catch (err) {
@@ -395,6 +420,7 @@ export function registerTools(
       },
     },
     async ({ address, amount_sats, comment }, { signal }) => {
+      const startedAt = Date.now();
       try {
         const recipient: Recipient = { kind: "address", address };
         // Refuse early, before contacting anyone
@@ -426,6 +452,7 @@ export function registerTools(
           // Every call gets a new invoice: an approval must outlive it
           approvalKey: `${address.trim().toLowerCase()} ${amount_sats}`,
           signal,
+          startedAt,
         });
         return ok({ ...result, address, description: resolved.description });
       } catch (err) {
@@ -507,6 +534,8 @@ export function registerTools(
 
   // ── L402 (Lightning HTTP 402) ──────────────────────────────────────
   const l402Tokens = new L402TokenStore();
+  /** URLs being paid for right now, by another call. */
+  const l402Paying = new Set<string>();
 
   const fetchL402 = async (
     url: URL,
@@ -527,10 +556,10 @@ export function registerTools(
     });
 
   const readBody = async (res: Response) => {
-    const text = await res.text();
+    const { text, truncated } = await readText(res, L402_MAX_BODY_CHARS);
     return {
-      body: text.slice(0, L402_MAX_BODY_CHARS),
-      bodyTruncated: text.length > L402_MAX_BODY_CHARS,
+      body: text,
+      bodyTruncated: truncated,
       contentType: res.headers.get("content-type") ?? undefined,
     };
   };
@@ -576,6 +605,7 @@ export function registerTools(
       },
     },
     async ({ url: rawUrl, method, headers, body, max_sats }, { signal }) => {
+      const startedAt = Date.now();
       try {
         const url = validateL402Url(rawUrl);
         const verb = method ?? "GET";
@@ -588,17 +618,22 @@ export function registerTools(
         // 1. First attempt, reusing a cached token when we have one.
         let res: Response | undefined;
         let usedCachedToken = false;
+        let unaccepted: L402Token | undefined;
         for (const token of l402Tokens.candidates(url)) {
           await res?.body?.cancel();
           const auth = buildL402Header(token, token.preimage);
           res = await fetchL402(url, verb, extraHeaders, body, auth);
           if (res.status !== 402) {
             usedCachedToken = true;
+            token.accepted = true;
             break;
           }
-          // Refused where it was bought: it has expired. Refused on any
-          // other URL: it just doesn't cover this one, so keep it.
-          if (token.url === resourceKey(url)) l402Tokens.delete(url);
+          // Refused on another URL than its own: it just doesn't cover this
+          // one, so keep it. Refused where it was bought: it has expired,
+          // unless it has never been good for anything.
+          if (token.url !== resourceKey(url)) continue;
+          if (token.accepted) l402Tokens.delete(url);
+          else unaccepted = token;
         }
         res ??= await fetchL402(url, verb, extraHeaders, body);
 
@@ -668,16 +703,43 @@ export function registerTools(
           );
         }
 
+        if (unaccepted) {
+          return fail(
+            new Error(
+              `Not paying again: ${unaccepted.amountSats} sats were already ` +
+                "paid for this URL, but the server has never accepted the " +
+                "token. Tell the user. The token is kept and tried on every " +
+                "call; l402_tokens with forget_origin gives it up.",
+            ),
+          );
+        }
+
         // 4. Pay the invoice through the configured Lightning backend,
         //    under the same spending guard as every other payment.
-        const payment = await payGuarded({
-          bolt11: challenge.invoice,
-          decoded,
-          amountSats: amount,
-          recipient: { kind: "l402", origin: url.origin },
-          approvalKey: `${resourceKey(url)} ${amount}`,
-          signal,
-        });
+        const key = resourceKey(url);
+        if (l402Paying.has(key)) {
+          return fail(
+            new Error(
+              "This URL is already being paid for by another call. Wait for " +
+                "it to finish, then call l402_fetch again.",
+            ),
+          );
+        }
+        l402Paying.add(key);
+        let payment: PaymentResult;
+        try {
+          payment = await payGuarded({
+            bolt11: challenge.invoice,
+            decoded,
+            amountSats: amount,
+            recipient: { kind: "l402", origin: url.origin },
+            approvalKey: `${key} ${amount}`,
+            signal,
+            startedAt,
+          });
+        } finally {
+          l402Paying.delete(key);
+        }
 
         if (!verifyPreimage(payment.preimage, decoded.paymentHash)) {
           return fail(
@@ -690,17 +752,23 @@ export function registerTools(
         }
 
         // 5. Cache the token and retry the request.
-        l402Tokens.set({
-          url: resourceKey(url),
+        const token: L402Token = {
+          url: key,
           scheme: challenge.scheme,
           macaroon: challenge.macaroon,
           preimage: payment.preimage,
           amountSats: amount,
           acquiredAt: Math.floor(Date.now() / 1000),
-        });
+        };
+        l402Tokens.set(token);
         const authHeader = buildL402Header(challenge, payment.preimage);
         try {
           res = await fetchL402(url, verb, extraHeaders, body, authHeader);
+          if (res.status === 402) {
+            await res.body?.cancel();
+            throw new Error("the server still asks for payment");
+          }
+          token.accepted = true;
           return ok({
             url: url.toString(),
             status: res.status,
@@ -710,7 +778,7 @@ export function registerTools(
               preimage: payment.preimage,
               paymentHash: decoded.paymentHash,
             },
-            tokenCachedFor: resourceKey(url),
+            tokenCachedFor: key,
             location: res.headers.get("location") ?? undefined,
             ...(await readBody(res)),
           });

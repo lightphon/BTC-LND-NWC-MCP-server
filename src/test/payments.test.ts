@@ -141,6 +141,17 @@ test("close() does not wait for an unanswered request", async () => {
   assert.ok(Date.now() - start < 1_000);
 });
 
+test("the caller can shorten the wait for a payment", async () => {
+  const b = new LndBackend({ restUrl: lnd.url, macaroonHex: "00" });
+  lnd.mode = "hold";
+  const start = Date.now();
+  await assert.rejects(
+    b.payInvoice({ bolt11: lnd.invoice(1_000).bolt11, waitMs: 100 }),
+    /lost track of the payment/,
+  );
+  assert.ok(Date.now() - start < 2_000);
+});
+
 test("LND payments in flight are listed as pending", async (t0) => {
   const { listen } = await import("./helpers.js");
   const urls: string[] = [];

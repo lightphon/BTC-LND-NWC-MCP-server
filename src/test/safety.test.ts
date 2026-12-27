@@ -53,6 +53,13 @@ test("release returns reserved budget after a failed payment", () => {
   assert.doesNotThrow(() => guard.reserve(1000));
 });
 
+test("an invoice reported as paid twice is counted once", () => {
+  const guard = new SpendingGuard(1000, 5000);
+  guard.reserve(1000, 10, "hash").commit(1003);
+  guard.reserve(1000, 10, "hash").commit(1003);
+  assert.equal(guard.spentLast24h(), 1003);
+});
+
 test("dailyBudgetSats=0 disables the budget check", () => {
   const guard = new SpendingGuard(1000, 0);
   for (let i = 0; i < 100; i++) guard.record(1000);

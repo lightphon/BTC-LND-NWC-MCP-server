@@ -90,6 +90,8 @@ export interface L402Token {
   amountSats: number;
   /** Unix timestamp (seconds) when the token was acquired. */
   acquiredAt: number;
+  /** Whether the server has ever honored it. */
+  accepted?: boolean;
 }
 
 /** Cache key of a URL: everything the server sees, i.e. no fragment. */
